@@ -223,11 +223,56 @@ def subscriptions_line(subscriptions: list[tuple[str, float]] | None, max_listed
             + ", ".join(f'"{n}"' for n in names) + ". Map what the user says to these yourself.")
 
 
+# The chat UI shows an answer card under each answer (answer_card.py): scope that ran, period, total, change,
+# chart/table, CSV and follow-ups. So the chat prompt drops the closing metadata line and the confidence label and
+# asks for a short answer that doesn't repeat the card. A2A stays text-only and keeps system.md as written.
+UI_ANSWER_REPLACEMENTS = {
+    "4. State your confidence (high / medium / low) with every answer, once, in the closing line.":
+        "4. Don't state a confidence level. Say plainly when results look incomplete or unexpected.",
+    "and name it (exact names) in the answer's closing line.":
+        "(the app shows the filter each query ran with under your answer).",
+    "One match: use it (the closing line names it; don't explain the mapping).":
+        "One match: use it (don't explain the mapping).",
+    ("1. Quick answer: 2-3 sentences with the key finding and primary metric.\n"
+     "2. Data: a compact table (top items first). Never dump raw rows inline.\n"
+     "3. Recommendations: actionable next steps, only if applicable. Don't offer to re-run for another scope.\n"
+     "4. One closing line, plain text with no heading: time range, scope (exact names), currency, cost type, "
+     "confidence."):
+        ("Under your answer the app shows a card for your LAST query: its total and month-over-month change, a chart "
+         "and table of its rows, the scope it ran with, the period, currency and cost type, a CSV download and "
+         "suggested follow-up questions. Don't repeat any of that.\n"
+         "Write the answer in this shape (markdown; bold labels, no # headings):\n"
+         "**Summary:** one sentence with the main finding (what changed or stands out). Don't restate the card's "
+         "total unless it is the point.\n"
+         "**Key insights**\n"
+         "- 2-4 bullets, most important first. One fact per bullet, with its number from the results; bold the "
+         "service, subscription or resource it is about. Data caveats (months with no data, partial periods, "
+         "marketplace left out) are a bullet here, not a paragraph.\n"
+         "**Recommendations**\n"
+         "- 1-3 actionable bullets, only when there is something to act on; otherwise leave this section out.\n"
+         "For a simple question (one number), the summary and at most two bullets is enough. No paragraphs longer "
+         "than two sentences.\n"
+         "Tables only for results of EARLIER queries that the answer needs (e.g. a weekly report's sections), top "
+         "items first. Never a table of the last query's rows. Never dump raw rows. Don't offer to re-run for "
+         "another scope or to include other data, and don't list follow-up questions (the card suggests them).\n"
+         "No closing metadata line."),
+}
+
+
 def build_system_prompt(today: dt.date | None = None, currency: str | None = None,
-                        subscriptions: list[tuple[str, float]] | None = None) -> list[dict]:
-    """Stable for a whole conversation, so providers can cache it (and the tools before it) as a prefix."""
+                        subscriptions: list[tuple[str, float]] | None = None, ui: bool = False) -> list[dict]:
+    """Stable for a whole conversation, so providers can cache it (and the tools before it) as a prefix.
+
+    ui=True: the chat app's variant (answer card under each answer); False: as written (A2A, evals).
+    """
     today = today or dt.date.today()
-    text = (load_prompt("system.md").replace("{today}", today.isoformat())
+    text = load_prompt("system.md")
+    if ui:
+        for old, new in UI_ANSWER_REPLACEMENTS.items():
+            if old not in text:
+                raise ValueError(f"system.md changed; update UI_ANSWER_REPLACEMENTS: {old[:60]!r}")
+            text = text.replace(old, new)
+    text = (text.replace("{today}", today.isoformat())
             .replace("{currency}", currency or "unknown")
             .replace("{subscriptions}", subscriptions_line(subscriptions)))
     return [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]

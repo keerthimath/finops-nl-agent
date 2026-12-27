@@ -15,6 +15,22 @@ class AdxError(RuntimeError):
     """Query failed in ADX. The message is safe to show to the model."""
 
 
+class AdxUnavailable(AdxError):
+    """The cluster can't be reached (stopped, starting, network): retrying the query or another one won't help."""
+
+
+_UNREACHABLE = ("Failed to process network request", "Max retries exceeded", "Connection refused",
+                "Connection aborted", "Name or service not known", "nodename nor servname",
+                "Temporary failure in name resolution", "Service Unavailable")
+
+
+def is_unreachable(exc: BaseException, msg: str) -> bool:
+    names = {c.__name__ for c in type(exc).__mro__}
+    if names & {"ConnectionError", "Timeout", "KustoNetworkError", "ConnectTimeout", "ReadTimeout"}:
+        return True
+    return any(m in msg for m in _UNREACHABLE)
+
+
 @dataclass
 class QueryResult:
     columns: list[str]
@@ -82,7 +98,8 @@ class AdxClient:
         try:
             response = self._get_client().execute(self._s.adx_database, kql, props)
         except Exception as exc:  # noqa: BLE001 - surface ADX message to the model
-            raise AdxError(_clean_error(exc)) from exc
+            msg = _clean_error(exc)
+            raise (AdxUnavailable if is_unreachable(exc, msg) else AdxError)(msg) from exc
 
         table = response.primary_results[0] if response.primary_results else None
         if table is None:

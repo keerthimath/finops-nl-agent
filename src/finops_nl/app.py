@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import chainlit as cl
 
-from finops_nl.adx import AdxClient
+from finops_nl.adx import AdxClient, AdxUnavailable
 from finops_nl.agent import Agent, build_system_prompt, make_llm
 from finops_nl.authorization import is_admin_user
 from finops_nl.config import Settings
@@ -109,6 +109,27 @@ def _register_favicon_ico() -> None:
 _register_favicon_ico()
 
 
+def _register_plotly_js() -> None:
+    """GET /plotly.min.js: the plotly.js that ships with the Python plotly package (same version as the figures).
+    The answer card loads it once per page to draw its chart with Plotly's zoom, hover and PNG download."""
+    from pathlib import Path
+
+    import plotly
+    from chainlit.server import app as server
+    from fastapi.responses import FileResponse
+
+    path = Path(plotly.__file__).parent / "package_data" / "plotly.min.js"
+
+    async def plotly_js():
+        return FileResponse(path, media_type="text/javascript", headers={"Cache-Control": "public, max-age=86400"})
+
+    server.add_api_route("/plotly.min.js", plotly_js, methods=["GET"], include_in_schema=False)
+    server.router.routes.insert(0, server.router.routes.pop())
+
+
+_register_plotly_js()
+
+
 def _register_header_link() -> None:
     """'Admin' in the chat header, for admins only; /admin links back to chat.
 
@@ -169,6 +190,7 @@ def _brand() -> None:
     from chainlit.config import config
 
     config.ui.name = "FinOps Assistant"
+    config.ui.custom_css = "/public/custom.css"  # keeps the logo in the header once a chat starts
 
 
 _brand()
@@ -220,6 +242,8 @@ async def starters():
     ]
 
 
+UNAVAILABLE_REPLY = ("I can't reach the cost data right now. The database may be stopped or still starting up, "
+                     "which can take a few minutes. Please try again shortly.")
 PINNED_COMMAND = "Pinned"  # composer button: select it and press send to open the pinned-questions panel
 
 
@@ -231,21 +255,32 @@ async def on_chat_start():
         "id": PINNED_COMMAND, "icon": "pin", "description": "Show your pinned questions",
         "button": True, "persistent": False,
     }])
+    user = cl.user_session.get("user")
+    # The pinned panel opens with each chat on wide screens and stays open while the user asks; the panel itself
+    # collapses at once on phones (where Chainlit shows it full screen) or when the user collapsed it last time.
+    await _show_pins(user.identifier if user else "dev", auto=True)
 
 
-async def _show_pins(identity: str) -> None:
-    """Pins are kept in the browser per user (public/elements/*.jsx); the panel reads them there."""
+async def _show_pins(identity: str, auto: bool = False) -> None:
+    """Pins are kept in the browser per user (public/elements/*.jsx); the panel reads them there.
+    auto: opened by the app at chat start, not by the user's "Pinned" command."""
     await cl.ElementSidebar.set_title("Pinned questions")
-    await cl.ElementSidebar.set_elements([cl.CustomElement(name="PinnedQuestions", props={"user": identity})],
-                                         key="pinned-questions")
+    await cl.ElementSidebar.set_elements(
+        [cl.CustomElement(name="PinnedQuestions", props={"user": identity, "auto": auto})],
+        key=f"pinned-questions-{'auto' if auto else 'user'}")
     cl.user_session.set("pins_open", True)
 
 
 async def _close_pins() -> None:
-    """Close the pinned-questions panel once a question is sent (a click on a pin sends it as a message)."""
     if cl.user_session.get("pins_open"):
         await cl.ElementSidebar.set_elements([])  # an empty list closes the side panel
         cl.user_session.set("pins_open", False)
+
+
+@cl.action_callback("pins_collapse")
+async def on_pins_collapse(action: cl.Action):
+    """The panel's Collapse button. "Pinned" + Enter in the composer opens it again."""
+    await _close_pins()
 
 
 async def _adx_for(identity: str) -> AdxClient:
@@ -264,7 +299,6 @@ async def on_message(message: cl.Message):
         await message.remove()  # the empty "Pinned" command message isn't part of the conversation
         await _show_pins(identity)  # no LLM call
         return
-    await _close_pins()
 
     try:
         adx = await _adx_for(identity)
@@ -274,13 +308,20 @@ async def on_message(message: cl.Message):
 
     profile = cl.user_session.get("profile")
     if profile is None:  # once per conversation, one query: currency + the user's subscriptions (RLS applies)
-        profile = await session_profile(adx, identity)
+        try:
+            async with cl.Step(name="Connecting to the cost data", type="run") as step:
+                profile = await session_profile(adx, identity, raise_unavailable=True)
+                step.output = f"{len(profile.subscriptions)} subscription(s) available"
+        except AdxUnavailable:
+            # Not cached: the next question tries again. No LLM call: every query would fail the same way.
+            await cl.Message(UNAVAILABLE_REPLY).send()
+            return
         cl.user_session.set("profile", profile)
     currency = profile.currency or "unknown"
     runner = ToolRunner(settings, adx, _references, user=identity, dashboard=_dashboard,
                         unavailable_tiles=cl.user_session.get("unavailable_tiles"), profile=profile)
     agent = Agent(settings, _llm, runner,
-                  build_system_prompt(currency=currency, subscriptions=profile.subscriptions))
+                  build_system_prompt(currency=currency, subscriptions=profile.subscriptions, ui=True))
 
     streamed: list[cl.Message] = []  # the message the model's text is streaming into, if any
 
@@ -318,12 +359,48 @@ async def on_message(message: cl.Message):
     cl.user_session.set("history", history)
     final = streamed[0] if streamed else cl.Message(content="")
     final.content = turn.answer  # ends the stream; also replaces it when the turn hit a limit
-    if not turn.hit_limit:  # charts for dashboard tiles, and let the user keep this question for later
-        try:
-            charts = _charts(turn, message.content, currency)
-        except Exception as exc:  # noqa: BLE001 - a chart must never cost the answer
-            log_event("chart_error", user=identity, error=str(exc)[:300])
-            charts = []
-        final.elements = charts + [cl.CustomElement(name="PinButton", display="inline",
-                                                    props={"question": message.content.strip(), "user": identity})]
+    if runner.unavailable and not turn.answer.strip():
+        final.content = UNAVAILABLE_REPLY
+    if not turn.hit_limit:
+        final.elements = _answer_elements(turn, message.content, profile, currency, identity)
     await final.send()
+
+
+def _figure_json(spec, currency: str) -> dict:
+    """The Plotly figure the card draws (same styling as the older inline charts)."""
+    import json
+
+    from finops_nl.charts import to_figure
+
+    return json.loads(to_figure(spec, currency).to_json())
+
+
+def _answer_elements(turn, question: str, profile, currency: str, identity: str) -> list:
+    """The answer card (scope that ran, total and change, chart/table, CSV, pin, follow-ups) for the last query.
+    No card (no cost result): the older charts + pin button. A card or chart must never cost the answer."""
+    from finops_nl.answer_card import build_card, next_subscriptions
+
+    previous = cl.user_session.get("scope_subscriptions")
+    try:
+        card = build_card(
+            turn.outcomes, question, currency=currency, subscriptions=[n for n, _ in profile.subscriptions],
+            previous_subscriptions=previous,
+            tile_visual=lambda t: _dashboard.tiles[t].visual if _dashboard and t in _dashboard.tiles else None,
+            tile_title=lambda t: _dashboard.tiles[t].title if _dashboard and t in _dashboard.tiles else None,
+            figure_builder=lambda spec: _figure_json(spec, currency))
+    except Exception as exc:  # noqa: BLE001
+        log_event("card_error", user=identity, error=str(exc)[:300])
+        card = None
+    cl.user_session.set("scope_subscriptions", next_subscriptions(card, previous))
+    if card is not None:
+        log_event("answer_card", user=identity, chips=[c["label"] for c in card.chips], warning=bool(card.warning),
+                  chart=(card.chart or {}).get("kind"), follow_ups=len(card.follow_ups))
+        return [cl.CustomElement(name="AnswerCard", display="inline",
+                                 props={"card": card.as_props(), "question": question.strip(), "user": identity})]
+    try:
+        charts = _charts(turn, question, currency)
+    except Exception as exc:  # noqa: BLE001
+        log_event("chart_error", user=identity, error=str(exc)[:300])
+        charts = []
+    return charts + [cl.CustomElement(name="PinButton", display="inline",
+                                      props={"question": question.strip(), "user": identity})]

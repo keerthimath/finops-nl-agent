@@ -1,0 +1,48 @@
+/* Look and feel on top of public/theme.json (light = "Calm", dark = "Midnight"). Loaded via config.ui.custom_css. */
+
+/* Colours the answer card uses for good/bad changes and warnings, per theme. */
+:root {
+  --fin-good: #047857; --fin-good-bg: #e7f6ef;
+  --fin-bad: #b45309;  --fin-bad-bg: #fdf1e3;
+  --fin-card-shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 6px 16px rgba(16, 24, 40, .04);
+  --fin-total-font: var(--font-sans);
+}
+.dark {
+  --fin-good: #34d399; --fin-good-bg: rgba(52, 211, 153, .12);
+  --fin-bad: #fbbf24;  --fin-bad-bg: rgba(251, 191, 36, .12);
+  --fin-card-shadow: none;
+  --fin-total-font: "Space Grotesk", var(--font-sans);
+}
+.fin-card { box-shadow: var(--fin-card-shadow); }
+.fin-total { font-family: var(--fin-total-font); letter-spacing: -0.02em; }
+
+/* Message box: one large rounded field with a round send button, as in the mockups. */
+#message-composer {
+  border-radius: 24px !important;
+  box-shadow: var(--fin-card-shadow);
+}
+#chat-submit { border-radius: 999px !important; }
+
+/* FinOps brand in the chat header, centred. Chainlit shows the logo only on the welcome screen, so once a chat
+   starts the header had no name. The logo follows the theme (Chainlit puts .dark on <html>), hides while the welcome
+   screen's own logo (img.logo) is showing, and gives way to Chainlit's "working" bars, which use the same centre
+   slot (the header's absolutely positioned child, empty when idle). */
+#header { border-bottom: 1px solid hsl(var(--border)); background: hsl(var(--card)); }
+.dark #header { background: transparent; }
+#header::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 150px;
+  height: 30px;
+  pointer-events: none;
+  background: url("/logo?theme=light") center / contain no-repeat;
+}
+.dark #header::before { background-image: url("/logo?theme=dark"); }
+body:has(img.logo) #header::before,
+#header:has(> div.absolute > *)::before { display: none; }
+@media (max-width: 480px) {
+  #header::before { width: 112px; height: 24px; }
+}

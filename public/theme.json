@@ -1,14 +1,65 @@
 {
+  "custom_fonts": [
+    "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600&display=swap"
+  ],
   "variables": {
     "light": {
-      "--primary": "213 68% 50%",
-      "--primary-foreground": "0 0% 100%",
-      "--ring": "213 68% 50%"
+      "--background": "220 23% 97.5%",
+      "--foreground": "213 14% 12.4%",
+      "--card": "0 0% 100.0%",
+      "--card-foreground": "213 14% 12.4%",
+      "--popover": "0 0% 100.0%",
+      "--popover-foreground": "213 14% 12.4%",
+      "--primary": "221 83% 53.3%",
+      "--primary-foreground": "0 0% 100.0%",
+      "--secondary": "216 22% 95.5%",
+      "--secondary-foreground": "213 14% 12.4%",
+      "--muted": "216 22% 95.5%",
+      "--muted-foreground": "214 10% 39.8%",
+      "--accent": "222 62% 95.9%",
+      "--accent-foreground": "213 14% 12.4%",
+      "--border": "217 17% 90.6%",
+      "--input": "215 17% 85.9%",
+      "--ring": "221 83% 53.3%",
+      "--sidebar-background": "0 0% 100.0%",
+      "--sidebar-foreground": "213 14% 12.4%",
+      "--sidebar-primary": "221 83% 53.3%",
+      "--sidebar-primary-foreground": "0 0% 100.0%",
+      "--sidebar-accent": "216 22% 95.5%",
+      "--sidebar-accent-foreground": "213 14% 12.4%",
+      "--sidebar-border": "217 17% 90.6%",
+      "--sidebar-ring": "221 83% 53.3%",
+      "--radius": "0.75rem",
+      "--font-sans": "Inter, ui-sans-serif, system-ui, sans-serif"
     },
     "dark": {
-      "--primary": "213 77% 56%",
-      "--primary-foreground": "0 0% 100%",
-      "--ring": "213 77% 56%"
+      "--background": "220 49% 8.4%",
+      "--foreground": "220 43% 93.1%",
+      "--card": "221 46% 12.4%",
+      "--card-foreground": "220 43% 93.1%",
+      "--popover": "221 46% 12.4%",
+      "--popover-foreground": "220 43% 93.1%",
+      "--primary": "172 66% 50.4%",
+      "--primary-foreground": "220 49% 8.4%",
+      "--secondary": "222 45% 15.7%",
+      "--secondary-foreground": "220 43% 93.1%",
+      "--muted": "222 45% 15.7%",
+      "--muted-foreground": "219 23% 65.5%",
+      "--accent": "223 42% 17.6%",
+      "--accent-foreground": "220 43% 93.1%",
+      "--border": "220 39% 21.8%",
+      "--input": "222 41% 25.1%",
+      "--ring": "172 66% 50.4%",
+      "--sidebar-background": "222 48% 10.6%",
+      "--sidebar-foreground": "220 43% 93.1%",
+      "--sidebar-primary": "172 66% 50.4%",
+      "--sidebar-primary-foreground": "220 49% 8.4%",
+      "--sidebar-accent": "222 45% 15.7%",
+      "--sidebar-accent-foreground": "220 43% 93.1%",
+      "--sidebar-border": "220 39% 21.8%",
+      "--sidebar-ring": "172 66% 50.4%",
+      "--radius": "0.75rem",
+      "--font-sans": "Inter, ui-sans-serif, system-ui, sans-serif"
     }
   }
 }

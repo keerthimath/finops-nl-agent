@@ -9,7 +9,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
-from .adx import AdxClient, AdxError, QueryResult
+from .adx import AdxClient, AdxError, AdxUnavailable, QueryResult
 from .config import Settings
 from .dashboard import SCOPE_COLUMNS, Dashboard, _kql_string, load_dashboard
 from .guard import GuardError, validate_kql
@@ -136,12 +136,18 @@ def profile_kql(days: int = 90) -> str:
 | summarize Cost = round(sum(EffectiveCost), 2), Rows = count() by SubAccountName, BillingCurrency"""
 
 
-async def session_profile(adx: AdxClient, user: str = "unknown") -> SessionProfile:
-    """Billing currency + the user's subscriptions, so the model needs no round trips for either."""
+async def session_profile(adx: AdxClient, user: str = "unknown", raise_unavailable: bool = False) -> SessionProfile:
+    """Billing currency + the user's subscriptions, so the model needs no round trips for either.
+
+    raise_unavailable: re-raise AdxUnavailable (cluster stopped or unreachable) so the chat can say so at once
+    instead of starting an answer whose every query will fail.
+    """
     try:
         res = await asyncio.to_thread(adx.query, profile_kql(NAME_LOOKBACK_DAYS))
     except AdxError as exc:
-        log_event("profile_error", user=user, error=str(exc)[:300])
+        log_event("profile_error", user=user, error=str(exc)[:300], unavailable=isinstance(exc, AdxUnavailable))
+        if raise_unavailable and isinstance(exc, AdxUnavailable):
+            raise
         return SessionProfile()
     col = {c: i for i, c in enumerate(res.columns)}
     rows_by_currency: dict[str, int] = {}
@@ -185,6 +191,12 @@ def match_names(text: str, items: list[tuple[str, float]], limit: int = 10) -> l
     return [[value, match, cost] for _, _, cost, value, match in scored[:limit]]
 
 
+UNAVAILABLE_MESSAGE = (
+    "The cost database (Azure Data Explorer) can't be reached right now: it may be stopped or still starting up. "
+    "Do not retry and do not run other queries. Tell the user in one or two sentences that the cost data is "
+    "unavailable at the moment and to try again in a few minutes; give no numbers.")
+
+
 @dataclass
 class ToolOutcome:
     name: str
@@ -196,6 +208,8 @@ class ToolOutcome:
     tile: str | None = None           # dashboard tile id, for charts
     source: str = ""                  # where the KQL came from, for the UI ("Dashboard tile: ...")
     repeat: bool = False              # a tile run already made this turn; not run again, no UI step
+    scope: list | None = None         # a tile's `scope` argument as it ran (answer card scope chip)
+    params: dict | None = None        # a tile's parameters as they ran (answer card scope chip)
 
 
 def _md_table(columns: list[str], rows: list[list[Any]], limit: int = 15) -> str:
@@ -254,6 +268,7 @@ class ToolRunner:
         # out of the tool list for the rest of the conversation.
         self._unavailable = unavailable_tiles if unavailable_tiles is not None else set()
         self._profile = profile or SessionProfile()
+        self.unavailable = False  # set when ADX can't be reached; later queries in this answer fail at once
         self._tile_runs: set[str] = set()  # tile + parameters + scope already run by this runner (one per turn)
 
     @property
@@ -458,6 +473,7 @@ class ToolRunner:
         out = await self._execute(name, kql, validate=True)
         out.tile = tile
         out.source = source
+        out.scope, out.params = args.get("scope") or None, params
         if not out.is_error:
             self._tile_runs.add(run_key)
         if fixed and not out.is_error:
@@ -489,8 +505,14 @@ class ToolRunner:
         except GuardError as exc:
             log_event("kql_rejected", user=self._user, reason=str(exc), kql=kql[:2000])
             return ToolOutcome(name, f"Query rejected: {exc}", True, kql=kql)
+        if self.unavailable:  # the cluster was unreachable earlier in this answer: don't wait for it again
+            return ToolOutcome(name, UNAVAILABLE_MESSAGE, True, kql=kql)
         try:
             res = await asyncio.to_thread(self._adx.query, kql)
+        except AdxUnavailable as exc:
+            self.unavailable = True
+            log_event("kql_unavailable", user=self._user, error=str(exc)[:300])
+            return ToolOutcome(name, UNAVAILABLE_MESSAGE, True, kql=kql)
         except AdxError as exc:
             log_event("kql_error", user=self._user, error=str(exc)[:500], kql=kql[:2000])
             return ToolOutcome(name, f"ADX error: {exc}", True, kql=kql)
