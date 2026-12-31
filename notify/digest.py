@@ -6,6 +6,8 @@ import datetime as dt
 COLUMNS = {"Section", "Name", "Current", "Previous", "Currency", "Day"}
 BREAKDOWNS = (("service", "By service"), ("resourceGroup", "By resource group"), ("user", "By user (owner tag)"))
 MAX_ALERTS = 8
+MOVER_LAYOUT = ("<26", ">11", ">10", ">7")
+ALERT_LAYOUT = ("<5", "<26", ">12", ">11")
 
 
 def change(cur: float, prev: float) -> str:
@@ -66,18 +68,22 @@ def movers(d: dict, section: str) -> list[tuple[str, str, str, str]]:
         (r["Name"], f"{r['Previous']:,.2f}", f"{r['Current']:,.2f}", change(r["Current"], r["Previous"])) for r in d[section]]
 
 
-def text_table(rows: list[tuple[str, str, str, str]]) -> str:
-    """Aligned columns for a code block (Discord has no tables)."""
-    return "\n".join(f"{n.replace('`', chr(39))[:26]:26} {a:>11} {b:>10} {c:>7}" for n, a, b, c in rows)
+def text_table(rows: list[tuple[str, str, str, str]], layout: tuple[str, ...]) -> str:
+    """Aligned columns for a code block (Discord has no tables). layout: "<26" = left, 26 wide; "<" columns are cut to fit."""
+    return "\n".join(" ".join(format(v.replace("`", "'")[:int(w[1:])] if w[0] == "<" else v, w) for v, w in zip(r, layout)) for r in rows)
 
 
-def alert_lines(d: dict, money, plain) -> list[str]:
-    lines = [f"{a['Day'][5:10]} {plain(a['Subject'])}: {money(a['Current'], a['Currency'])}, " + (
-                 f"usually {money(a['Baseline'], a['Currency'])}" if a["Baseline"] >= 0.01 else "new")
-             for a in d["alerts"][:MAX_ALERTS]]
-    if len(d["alerts"]) > MAX_ALERTS:
-        lines.append(f"+{len(d['alerts']) - MAX_ALERTS} more")
-    return lines or ["None"]
+def alert_rows(d: dict) -> list[tuple[str, str, str, str]]:
+    """Table rows, header first: day, who or what, cost, usual cost. Amounts in another unit (DBU) say so."""
+    def amount(a, key):
+        return f"{a[key]:,.2f}" + ("" if a["Currency"] == d["currency"] else f" {a['Currency']}")
+    return [("Day", "Who or what", f"Cost ({d['currency']})", "Usual")] + [
+        (a["Day"][5:10], a["Subject"] or "(unnamed)", amount(a, "Current"), amount(a, "Baseline") if a["Baseline"] >= 0.01 else "new")
+        for a in d["alerts"][:MAX_ALERTS]]
+
+
+def more_alerts(d: dict) -> str:
+    return f"+{len(d['alerts']) - MAX_ALERTS} more" if len(d["alerts"]) > MAX_ALERTS else ""
 
 
 def bars(items: list[tuple[str, float, str]]) -> str:
@@ -94,9 +100,10 @@ def discord(rule: dict, digests: list[dict], money, plain, sparkline, link: str 
             values = [v for _, v in d["daily"]]
             fields.append({"name": "Daily cost", "value": f"`{sparkline(values)}` {min(values):,.2f} to {max(values):,.2f} {d['currency']}"})
             fields += [{"name": name, "value": f"```\n{bars(breakdown(d, s))[:1000]}\n```"} for s, name in BREAKDOWNS if d[s]]
-            fields += [{"name": name, "value": f"```\n{text_table(movers(d, s))[:1000]}\n```"}
+            fields += [{"name": name, "value": f"```\n{text_table(movers(d, s), MOVER_LAYOUT)[:1000]}\n```"}
                        for s, name in (("up", "🔴 Biggest increases"), ("down", "🟢 Biggest decreases")) if d[s]]
-            fields.append({"name": "🟠 Alerts this week", "value": "\n".join(alert_lines(d, money, plain))[:1024]})
+            fields.append({"name": "🟠 Alerts this week", "value":
+                           f"```\n{text_table(alert_rows(d), ALERT_LAYOUT)[:1000]}\n```{more_alerts(d)}" if d["alerts"] else "None"})
         out.append({"content": f"**{rule['title']}**", "allowed_mentions": {"parse": []}, "embeds": [{
             "title": d["period"], "description": f"**{headline(d, money)}**", "color": DISCORD_COLOR[tone(d)], "fields": fields,
             "footer": {"text": f"{rule['id']} | UTC days, amortized cost"}, **({"url": link} if link else {})}]})
@@ -111,12 +118,12 @@ def teams(rule: dict, digests: list[dict], money, plain, sparkline, link: str | 
         return {"type": kind, "title": title, "color": color, "data": [{"x": x, "y": y} for x, y in data],
                 "fallback": text(fallback, fontType="Monospace")}
 
-    def table(rows, color):
+    def table(rows, widths, right, color=None):   # right = first right-aligned column; color = for the last column
         def cell(value, i, j):
-            style = {"weight": "Bolder"} if i == 0 else {"color": color, "weight": "Bolder"} if j == 3 else {}
+            style = {"weight": "Bolder"} if i == 0 else {"color": color, "weight": "Bolder"} if color and j == len(widths) - 1 else {}
             return {"type": "TableCell", "items": [text(plain(value)[:90], **style)]}
         return {"type": "Table", "firstRowAsHeader": True, "gridStyle": "default",
-                "columns": [{"width": 4}] + [{"width": w, "horizontalCellContentAlignment": "Right"} for w in (2, 2, 2)],
+                "columns": [{"width": w, **({"horizontalCellContentAlignment": "Right"} if j >= right else {})} for j, w in enumerate(widths)],
                 "rows": [{"type": "TableRow", "cells": [cell(v, i, j) for j, v in enumerate(r)]} for i, r in enumerate(rows)]}
 
     out = []
@@ -135,8 +142,11 @@ def teams(rule: dict, digests: list[dict], money, plain, sparkline, link: str | 
                                    "\n\n".join(f"{plain(n)[:60]}: {v:,.2f} {c}".rstrip() for n, v, c in items), color)]
             for s, name in (("up", "Biggest increases"), ("down", "Biggest decreases")):
                 if d[s]:
-                    body += [text(name, weight="Bolder", separator=True, color=TEAMS_COLOR[s]), table(movers(d, s), TEAMS_COLOR[s])]
-            body += [text("Alerts this week", weight="Bolder", separator=True, color="Warning"), text("\n\n".join(alert_lines(d, money, plain)))]
+                    body += [text(name, weight="Bolder", separator=True, color=TEAMS_COLOR[s]), table(movers(d, s), (4, 2, 2, 2), 1, TEAMS_COLOR[s])]
+            body += [text("Alerts this week", weight="Bolder", separator=True, color="Warning"),
+                     table(alert_rows(d), (1, 4, 2, 2), 2) if d["alerts"] else text("None")]
+            if more_alerts(d):
+                body.append(text(more_alerts(d), isSubtle=True))
         card = {"type": "AdaptiveCard", "$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "version": "1.5",
                 "msteams": {"width": "Full"}, "body": body}
         if link:

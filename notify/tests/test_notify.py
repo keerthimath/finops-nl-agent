@@ -210,9 +210,13 @@ class MessageTests(unittest.TestCase):
         card = digest.teams(*args)[0]
         self.assertLessEqual(len(json.dumps(card).encode()), notify.TEAMS_MAX_BYTES)
         tables = [b for b in card["attachments"][0]["content"]["body"] if b["type"] == "Table"]
-        self.assertEqual([[len(r["cells"]) for r in t["rows"]] for t in tables], [[4] * 6] * 2)   # header + 5 rows, twice
+        self.assertEqual([[len(r["cells"]) for r in t["rows"]] for t in tables], [[4] * 6, [4] * 6, [4] * 9])   # header + 5, 5 and 8 rows
         self.assertEqual(digest.movers(d[0], "up")[1][1:], ("5.00", "10.00", "+100%"))
-        self.assertEqual(len({len(line) for line in digest.text_table(digest.movers(d[0], "up")).splitlines()}), 1)   # aligned
+        self.assertEqual(len({len(line) for line in digest.text_table(digest.movers(d[0], "up"), digest.MOVER_LAYOUT).splitlines()}), 1)   # aligned
+        self.assertEqual(digest.more_alerts(d[0]), "+22 more")
+        dbu = {**d[0], "alerts": [{**row("a"), "Currency": "DBU", "Current": 100.0, "Baseline": 0.0}]}
+        self.assertEqual(digest.alert_rows(dbu)[1][1:], ("a", "100.00 DBU", "new"))   # never shown as money
+        self.assertIn("None", json.dumps(digest.teams(self.rule, [{**d[0], "alerts": []}], *args[2:])[0]))
 
     def test_parameters_must_be_numbers(self):
         with self.assertRaises(ValueError):
