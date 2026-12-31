@@ -115,7 +115,7 @@ def discord(rule: dict, rows: list[dict], link: str | None = None) -> dict:
         if d["drivers"]:
             fields.append({"name": "What went up", "value": "\n".join(plain(x) for x in d["drivers"])[:1000]})
         fields.append({"name": f"Last {len(d['trend'])} days", "value": f"`{sparkline([c for _, c in d['trend']])}`"})
-        embeds.append({"title": plain(d["subject"]), "color": 0xD95926, "fields": fields,
+        embeds.append({"title": plain(d["subject"]), "color": 0xD03B3B, "fields": fields,
                        "footer": {"text": f"{rule['id']} | {row['Day'][:10]} UTC"}, **({"url": link} if link else {})})
     more = f" (+{len(rows) - MAX_ITEMS} more)" if len(rows) > MAX_ITEMS else ""
     return {"content": f"**{rule['title']}**: {len(rows)} on {rows[0]['Day'][:10]}{more}", "embeds": embeds,
@@ -137,7 +137,8 @@ def teams(rule: dict, rows: list[dict], link: str | None = None, items: int = MA
             {"type": "TextBlock", "weight": "Bolder", "color": "Attention", "wrap": True, "text": plain(d["subject"])},
             {"type": "FactSet", "facts": facts},
             {"type": "Chart.VerticalBar", "title": f"Daily {'usage' if row['Currency'] == 'DBU' else 'cost'} ({row['Currency']})", "showBarValues": False,
-             "data": [{"x": x[5:], "y": y} for x, y in d["trend"]],
+             "data": [{"x": x[5:], "y": y, "color": "categoricalBlue"} for x, y in d["trend"][:-1]]
+                     + [{"x": x[5:], "y": y, "color": "attention"} for x, y in d["trend"][-1:]],   # the unusual day
              # clients that can't draw charts show this instead
              "fallback": {"type": "TextBlock", "fontType": "Monospace", "text": sparkline([c for _, c in d["trend"]])}}]})
     card = {"type": "AdaptiveCard", "$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "version": "1.5",

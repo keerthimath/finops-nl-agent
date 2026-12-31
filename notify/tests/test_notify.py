@@ -200,6 +200,7 @@ class MessageTests(unittest.TestCase):
         rows += [item(s, f"`@everyone` {i} " + "n" * 400, 10.0, 5.0) for s in ("service", "resourceGroup", "user", "up", "down") for i in range(5)]
         d = digest.summarize(rows, [row("n" * 500)] * 30, dt.date(2026, 12, 29))
         self.assertIn("only 1 of 7 days", digest.headline(d[0], notify.money))
+        self.assertEqual([digest.tone({"days": 7, "total": {"Current": c, "Previous": 100}}) for c in (120, 80, 102)], ["up", "down", "flat"])
         self.assertEqual(digest.breakdown(d[0], "service")[-1], ("Everything else", 50.0, ""))
         args = (self.rule, d, notify.money, notify.plain, notify.sparkline)
         e = digest.discord(*args)[0]["embeds"][0]

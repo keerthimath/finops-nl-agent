@@ -30,6 +30,19 @@ def summarize(rows: list[dict], alerts: list[dict], end: dt.date) -> list[dict]:
     return out
 
 
+def tone(d: dict) -> str:
+    """up = notably more than last week, down = notably less, flat = within 5%."""
+    cur, prev = d["total"]["Current"], d["total"]["Previous"]
+    if not d["days"]:
+        return "none"
+    return "up" if cur > prev * 1.05 else "down" if cur < prev * 0.95 else "flat"
+
+
+# Color always comes with words or a sign, so nothing depends on seeing it. Red = costs more, green = costs less.
+DISCORD_COLOR = {"up": 0xD03B3B, "down": 0x199E70, "flat": 0x3987E5, "none": 0xC98500}
+TEAMS_COLOR = {"up": "Attention", "down": "Good", "flat": "Accent", "none": "Warning"}
+
+
 def headline(d: dict, money) -> str:
     t = d["total"]
     if not d["days"]:
@@ -75,10 +88,10 @@ def discord(rule: dict, digests: list[dict], money, plain, sparkline, link: str 
             fields.append({"name": "Daily cost", "value": f"`{sparkline(values)}` {min(values):,.2f} to {max(values):,.2f} {d['currency']}"})
             fields += [{"name": name, "value": f"```\n{bars(breakdown(d, s))[:1000]}\n```"} for s, name in BREAKDOWNS if d[s]]
             fields += [{"name": name, "value": "\n".join(movers(d, s, money, plain))[:1024]}
-                       for s, name in (("up", "Biggest increases"), ("down", "Biggest decreases")) if d[s]]
-            fields.append({"name": "Alerts this week", "value": "\n".join(alert_lines(d, money, plain))[:1024]})
+                       for s, name in (("up", "🔴 Biggest increases"), ("down", "🟢 Biggest decreases")) if d[s]]
+            fields.append({"name": "🟠 Alerts this week", "value": "\n".join(alert_lines(d, money, plain))[:1024]})
         out.append({"content": f"**{rule['title']}**", "allowed_mentions": {"parse": []}, "embeds": [{
-            "title": d["period"], "description": f"**{headline(d, money)}**", "color": 0x3987E5, "fields": fields,
+            "title": d["period"], "description": f"**{headline(d, money)}**", "color": DISCORD_COLOR[tone(d)], "fields": fields,
             "footer": {"text": f"{rule['id']} | UTC days, amortized cost"}, **({"url": link} if link else {})}]})
     return out
 
@@ -87,27 +100,28 @@ def teams(rule: dict, digests: list[dict], money, plain, sparkline, link: str | 
     def text(t, **kw):
         return {"type": "TextBlock", "wrap": True, "text": t, **kw}
 
-    def chart(kind, title, data, fallback):
-        return {"type": kind, "title": title, "data": [{"x": x, "y": y} for x, y in data],
+    def chart(kind, title, data, fallback, color):
+        return {"type": kind, "title": title, "color": color, "data": [{"x": x, "y": y} for x, y in data],
                 "fallback": text(fallback, fontType="Monospace")}
 
     out = []
     for d in digests:
-        body = [text(rule["title"], size="Large", weight="Bolder"), text(d["period"], isSubtle=True, spacing="None"),
-                text(headline(d, money), weight="Bolder")]
+        body = [{"type": "Container", "style": "accent", "bleed": True, "items": [
+                    text(rule["title"], size="Large", weight="Bolder"), text(d["period"], spacing="None")]},
+                text(headline(d, money), weight="Bolder", size="Medium", color=TEAMS_COLOR[tone(d)])]
         if d["days"]:
             body.append(chart("Chart.VerticalBar", f"Daily cost ({d['currency']})", [(x[5:], y) for x, y in d["daily"]],
-                              sparkline([v for _, v in d["daily"]])))
-            for s, name in BREAKDOWNS:
+                              sparkline([v for _, v in d["daily"]]), "categoricalBlue"))
+            for (s, name), color in zip(BREAKDOWNS, ("categoricalTeal", "categoricalPurple", "categoricalMarigold")):
                 if d[s]:
                     items = breakdown(d, s)
                     body += [text(name, weight="Bolder", separator=True),
-                             chart("Chart.HorizontalBar", f"{name} ({d['currency']})", [(n[:40], v) for n, v, _ in items],
-                                   "\n\n".join(f"{plain(n)[:60]}: {v:,.2f} {c}".rstrip() for n, v, c in items))]
+                             chart("Chart.HorizontalBar", f"{name} ({d['currency']})", [(f"{n[:40]} ({c})" if c else n[:40], v) for n, v, c in items],
+                                   "\n\n".join(f"{plain(n)[:60]}: {v:,.2f} {c}".rstrip() for n, v, c in items), color)]
             for s, name in (("up", "Biggest increases"), ("down", "Biggest decreases")):
                 if d[s]:
-                    body += [text(name, weight="Bolder", separator=True), text("\n\n".join(movers(d, s, money, plain)))]
-            body += [text("Alerts this week", weight="Bolder", separator=True), text("\n\n".join(alert_lines(d, money, plain)))]
+                    body += [text(name, weight="Bolder", separator=True, color=TEAMS_COLOR[s]), text("\n\n".join(movers(d, s, money, plain)))]
+            body += [text("Alerts this week", weight="Bolder", separator=True, color="Warning"), text("\n\n".join(alert_lines(d, money, plain)))]
         card = {"type": "AdaptiveCard", "$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "version": "1.5",
                 "msteams": {"width": "Full"}, "body": body}
         if link:
