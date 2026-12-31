@@ -16,7 +16,7 @@ let costs = materialize(
 let weeks = costs
     | mv-expand Item = pack_array(pack_array('total', 'Total'), pack_array('service', service),
         pack_array('resourceGroup', resourceGroup), pack_array('user', user),
-        pack_array('resource', strcat(resource, ' (', resourceGroup, ')')))
+        pack_array('resource', iff(resourceGroup startswith '(', resource, strcat(resource, ' (', resourceGroup, ')'))))
     | extend Section = tostring(Item[0]), Name = tostring(Item[1])
     | where isnotempty(Name)
     | summarize Current = sumif(Cost, Day > day - 7d), Previous = sumif(Cost, Day <= day - 7d) by Section, Name, Currency

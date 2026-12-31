@@ -60,8 +60,15 @@ def breakdown(d: dict, section: str) -> list[tuple[str, float, str]]:
     return items
 
 
-def movers(d: dict, section: str, money, plain) -> list[str]:
-    return [f"{plain(r['Name'])}: {money(r['Previous'], d['currency'])} → {money(r['Current'], d['currency'])}" for r in d[section]]
+def movers(d: dict, section: str) -> list[tuple[str, str, str, str]]:
+    """Table rows, header first: resource, week before, this week, change."""
+    return [(f"Resource ({d['currency']})", "Week before", "This week", "Change")] + [
+        (r["Name"], f"{r['Previous']:,.2f}", f"{r['Current']:,.2f}", change(r["Current"], r["Previous"])) for r in d[section]]
+
+
+def text_table(rows: list[tuple[str, str, str, str]]) -> str:
+    """Aligned columns for a code block (Discord has no tables)."""
+    return "\n".join(f"{n.replace('`', chr(39))[:26]:26} {a:>11} {b:>10} {c:>7}" for n, a, b, c in rows)
 
 
 def alert_lines(d: dict, money, plain) -> list[str]:
@@ -87,7 +94,7 @@ def discord(rule: dict, digests: list[dict], money, plain, sparkline, link: str 
             values = [v for _, v in d["daily"]]
             fields.append({"name": "Daily cost", "value": f"`{sparkline(values)}` {min(values):,.2f} to {max(values):,.2f} {d['currency']}"})
             fields += [{"name": name, "value": f"```\n{bars(breakdown(d, s))[:1000]}\n```"} for s, name in BREAKDOWNS if d[s]]
-            fields += [{"name": name, "value": "\n".join(movers(d, s, money, plain))[:1024]}
+            fields += [{"name": name, "value": f"```\n{text_table(movers(d, s))[:1000]}\n```"}
                        for s, name in (("up", "🔴 Biggest increases"), ("down", "🟢 Biggest decreases")) if d[s]]
             fields.append({"name": "🟠 Alerts this week", "value": "\n".join(alert_lines(d, money, plain))[:1024]})
         out.append({"content": f"**{rule['title']}**", "allowed_mentions": {"parse": []}, "embeds": [{
@@ -103,6 +110,14 @@ def teams(rule: dict, digests: list[dict], money, plain, sparkline, link: str | 
     def chart(kind, title, data, fallback, color):
         return {"type": kind, "title": title, "color": color, "data": [{"x": x, "y": y} for x, y in data],
                 "fallback": text(fallback, fontType="Monospace")}
+
+    def table(rows, color):
+        def cell(value, i, j):
+            style = {"weight": "Bolder"} if i == 0 else {"color": color, "weight": "Bolder"} if j == 3 else {}
+            return {"type": "TableCell", "items": [text(plain(value)[:90], **style)]}
+        return {"type": "Table", "firstRowAsHeader": True, "gridStyle": "default",
+                "columns": [{"width": 4}] + [{"width": w, "horizontalCellContentAlignment": "Right"} for w in (2, 2, 2)],
+                "rows": [{"type": "TableRow", "cells": [cell(v, i, j) for j, v in enumerate(r)]} for i, r in enumerate(rows)]}
 
     out = []
     for d in digests:
@@ -120,7 +135,7 @@ def teams(rule: dict, digests: list[dict], money, plain, sparkline, link: str | 
                                    "\n\n".join(f"{plain(n)[:60]}: {v:,.2f} {c}".rstrip() for n, v, c in items), color)]
             for s, name in (("up", "Biggest increases"), ("down", "Biggest decreases")):
                 if d[s]:
-                    body += [text(name, weight="Bolder", separator=True, color=TEAMS_COLOR[s]), text("\n\n".join(movers(d, s, money, plain)))]
+                    body += [text(name, weight="Bolder", separator=True, color=TEAMS_COLOR[s]), table(movers(d, s), TEAMS_COLOR[s])]
             body += [text("Alerts this week", weight="Bolder", separator=True, color="Warning"), text("\n\n".join(alert_lines(d, money, plain)))]
         card = {"type": "AdaptiveCard", "$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "version": "1.5",
                 "msteams": {"width": "Full"}, "body": body}

@@ -125,8 +125,8 @@ class RuleTests(unittest.TestCase):
         self.assertAlmostEqual(sum(r["Current"] for r in rows if r["Section"] == "day" and r["Currency"] == "USD"),
                                total["Current"], delta=0.1)
         self.assertEqual(sum(r["Section"] == "service" and r["Currency"] == "USD" for r in rows), 4)
-        self.assertIn("sub-drop-Storage (sub-drop)", " ".join(r["Name"].replace("(no resource group)", "sub-drop")
-                                                             for r in rows if r["Section"] == "down"))
+        down = next(r for r in rows if r["Section"] == "down")
+        self.assertEqual(down["Name"], "sub-drop-Storage")   # no "(no resource group)" suffix
         for target in ("discord", "teams"):
             messages = notify.digest_messages(rule, list(self.rules.values()), {}, target, None, self.query)
             self.assertEqual(len(messages), 2)   # USD and EUR are never added up
@@ -207,7 +207,12 @@ class MessageTests(unittest.TestCase):
         self.assertLessEqual(max(len(f["value"]) for f in e["fields"]), 1024)
         self.assertLessEqual(len(e["title"] + e["description"] + e["footer"]["text"]) + sum(len(f["name"] + f["value"]) for f in e["fields"]), 6000)
         self.assertTrue(all(f["value"].count("```") in (0, 2) for f in e["fields"]))
-        self.assertLessEqual(len(json.dumps(digest.teams(*args)[0]).encode()), notify.TEAMS_MAX_BYTES)
+        card = digest.teams(*args)[0]
+        self.assertLessEqual(len(json.dumps(card).encode()), notify.TEAMS_MAX_BYTES)
+        tables = [b for b in card["attachments"][0]["content"]["body"] if b["type"] == "Table"]
+        self.assertEqual([[len(r["cells"]) for r in t["rows"]] for t in tables], [[4] * 6] * 2)   # header + 5 rows, twice
+        self.assertEqual(digest.movers(d[0], "up")[1][1:], ("5.00", "10.00", "+100%"))
+        self.assertEqual(len({len(line) for line in digest.text_table(digest.movers(d[0], "up")).splitlines()}), 1)   # aligned
 
     def test_parameters_must_be_numbers(self):
         with self.assertRaises(ValueError):
