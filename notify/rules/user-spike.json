@@ -1,6 +1,6 @@
 {
   "id": "user-spike",
-  "title": "Unusual user cost",
+  "title": "Unusual cost by user or resource group",
   "severity": "warning",
   "schedule": "daily",
   "channel": "finops",

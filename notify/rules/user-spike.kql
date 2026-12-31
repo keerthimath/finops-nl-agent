@@ -4,17 +4,21 @@
 //   limit       = the larger of sensitivity x normal high, and normal high + sensitivity x (normal high - median)
 // Users with under minHistoryDays of history have no normal yet: their limit is all users' 90th percentile day, or
 // sensitivity x their own highest day so far, whichever is larger. minIncrease only filters out pennies.
-// "User" = the Creator tag (any letter case), as on the dashboard's Users page.
+// "User" = the first of ownerTags the resource has (any letter case). Resources with none of them are judged by resource
+// group instead, so the rule works on a hub without owner tags; to turn that off, make the fallback ''.
 // Parameters (from user-spike.json): sensitivity (higher = fewer alerts), historyDays, minHistoryDays, minIncrease, lagDays
+let ownerTags = dynamic(['creator', 'createdby', 'created-by', 'owner']);   // lower case, most trusted first
 let day = startofday(ago(lagDays * 1d));
 let startDay = day - historyDays * 1d;
 let daily = materialize(
     Costs_v1_2()
     | where ChargePeriodStart >= startDay and ChargePeriodStart < day + 1d
-    | mv-apply TagKey = bag_keys(Tags) to typeof(string) on (
-        where TagKey =~ 'Creator' | summarize User = take_any(tostring(Tags[TagKey])))
+    | extend TagBag = todynamic(tolower(tostring(Tags)))
+    | mv-apply OwnerTag = ownerTags to typeof(string) on (
+        summarize Owners = make_list_if(tostring(TagBag[OwnerTag]), isnotempty(tostring(TagBag[OwnerTag]))))
+    | extend User = coalesce(tostring(Owners[0]),
+        iff(isempty(x_ResourceGroupName), '', strcat('Resource group ', tolower(x_ResourceGroupName))))
     | where isnotempty(User)
-    | extend User = tolower(User)
     | summarize Cost = sum(EffectiveCost) by User, BillingCurrency, ServiceName, Day = startofday(ChargePeriodStart));
 let trend = materialize(daily
     | make-series Costs = sum(Cost) default = 0.0 on Day from startDay to day + 1d step 1d by User, BillingCurrency);

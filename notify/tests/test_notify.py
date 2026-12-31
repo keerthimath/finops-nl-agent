@@ -22,6 +22,9 @@ DB = "NetDefaultDB"
 DAY = dt.datetime.now(dt.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - dt.timedelta(days=2)
 
 
+RESOURCE_GROUPS = {"sub-spike": "RG-Spike", "sub-flat": "rg-flat", "users": "rg-users"}   # by subscription
+
+
 def mgmt(csl):
     req = urllib.request.Request(EMULATOR + "/v1/rest/mgmt", data=json.dumps({"db": DB, "csl": csl}).encode(),
                                  headers={"Content-Type": "application/json"})
@@ -49,6 +52,7 @@ def fake_costs():
         add("users", {"Creator": "Spike@example.com"}, "Azure Databricks", noise(210 if last else 30))
         add("users", {"creator": "spike@example.com"}, "Storage", noise(5))                    # same user, other case
         add("users", {"Creator": "ten@example.com"}, "Storage", 50.0 if last else noise(10))   # the $10 -> $50 case
+        add("users", {"OWNER": "owner@example.com", "env": "x"}, "Storage", 60.0 if last else noise(10))
         add("users", {"Creator": "swings@example.com"}, "Storage", 50.0 if last else [8, 10, 12, 45, 52][off % 5])
         add("users", {"Creator": "pennies@example.com"}, "Storage", 0.5 if last else 0.05)     # 10x, but pennies
         if last or off % 7 == 0:
@@ -77,10 +81,10 @@ class RuleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         mgmt(".drop table FakeCosts ifexists")
-        mgmt(".create table FakeCosts (ChargePeriodStart:datetime, SubAccountId:string, SubAccountName:string, Tags:dynamic,"
+        mgmt(".create table FakeCosts (ChargePeriodStart:datetime, SubAccountId:string, SubAccountName:string, Tags:dynamic, x_ResourceGroupName:string,"
              " ServiceName:string, ChargeCategory:string, EffectiveCost:real, BillingCurrency:string)")
         lines = [json.dumps({"ChargePeriodStart": (DAY + dt.timedelta(days=o)).isoformat(), "SubAccountId": "/subscriptions/" + s,
-                             "SubAccountName": s, "Tags": t, "ServiceName": v, "ChargeCategory": "Usage", "EffectiveCost": c,
+                             "SubAccountName": s, "Tags": t, "x_ResourceGroupName": RESOURCE_GROUPS.get(s, ""), "ServiceName": v, "ChargeCategory": "Usage", "EffectiveCost": c,
                              "BillingCurrency": u}) for o, s, t, v, c, u in fake_costs()]
         mgmt(".ingest inline into table FakeCosts with (format=multijson) <|\n" + "\n".join(lines))
         mgmt(".create-or-alter function Costs_v1_2() { FakeCosts }")
@@ -91,7 +95,8 @@ class RuleTests(unittest.TestCase):
 
     def test_user_spike(self):
         rows = {r["Subject"]: r for r in self.run_rule("user-spike")}
-        self.assertEqual(set(rows), {"ten@example.com", "spike@example.com", "new@example.com", "euro@example.com"})
+        self.assertEqual(set(rows), {"ten@example.com", "spike@example.com", "new@example.com", "euro@example.com",
+                                     "owner@example.com", "Resource group rg-spike"})   # untagged: by resource group
         r = rows["spike@example.com"]
         self.assertAlmostEqual(r["Current"], 215, delta=12)
         self.assertAlmostEqual(r["Baseline"], 35, delta=3)
