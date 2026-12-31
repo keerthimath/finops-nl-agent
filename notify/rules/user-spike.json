@@ -1,0 +1,9 @@
+{
+  "id": "user-spike",
+  "title": "Unusual user cost",
+  "severity": "warning",
+  "schedule": "daily",
+  "channel": "finops",
+  "enabled": true,
+  "parameters": { "sensitivity": 1.5, "historyDays": 30, "minHistoryDays": 7, "minIncrease": 5.0, "lagDays": 2 }
+}
