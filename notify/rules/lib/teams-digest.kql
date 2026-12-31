@@ -1,0 +1,85 @@
+// Digest rows + the week's alerts -> one Teams message per currency. Every card element is a row with a position (Seq).
+// Expects: lag, items = digest rows, weekAlerts = the daily rules' rows for the 7 days (RuleNo = rule order).
+let lastDay = startofday(ago(lag * 1d));
+let bold = dynamic({"weight": "Bolder"});
+let section = dynamic({"weight": "Bolder", "separator": true});
+let sections = datatable(Section:string, Seq:long, Title:string, Color:string) [
+    'service', 10, 'By service', 'categoricalTeal', 'resourceGroup', 20, 'By resource group', 'categoricalPurple',
+    'user', 30, 'By user (owner tag)', 'categoricalMarigold', 'up', 40, 'Biggest increases', 'Attention', 'down', 50, 'Biggest decreases', 'Good'];
+let days = materialize(items | where Section == 'day' | project Currency, Name, Current);
+let totals = materialize(
+    union (items | where Section == 'total' | project Currency, Cur = Current, Prev = Previous),
+        (print Currency = '', Cur = 0.0, Prev = 0.0 | where toscalar(items | count) == 0)
+    | join kind=leftouter (days | where Current != 0 | summarize Days = count() by Currency) on Currency
+    | project Currency, Cur, Prev, Days = coalesce(Days, 0), Key = 1);
+let ranked = items
+    | lookup kind=inner sections on Section
+    | order by Seq asc, iff(Section in ('up', 'down'), abs(Current - Previous), Current) desc, Name asc;
+let breakdowns = ranked
+    | where Section in ('service', 'resourceGroup', 'user')
+    | project Currency, Seq, Section, Title, Color, Name, Current, Change = change(Current, Previous), Last = 0;
+let rest = breakdowns
+    | summarize Listed = sum(Current) by Currency, Seq, Section, Title, Color
+    | join kind=inner totals on Currency
+    | project Currency, Seq, Section, Title, Color, Name = iff(Section == 'user', 'Other or untagged', 'Everything else'),
+        Current = round(Cur - Listed, 2), Change = '', Last = 1
+    | where Current >= 0.01;
+let shownAlerts = materialize(weekAlerts
+    | extend Key = 1
+    | join kind=inner totals on Key
+    | where Currency == Currency1 or Currency == 'DBU'
+    | order by Currency1 asc, Day desc, RuleNo asc, Current - Baseline desc, Subject asc
+    | extend N = row_number(1, prev(Currency1) != Currency1)
+    | project Card = Currency1, N, Day, Subject, Baseline, Unit = iff(Currency == Currency1, '', strcat(' ', Currency)), Current);
+let elements = union
+    (totals | project Currency, Seq = 1, Element = bag_pack('type', 'Container', 'style', 'accent', 'bleed', true, 'items', pack_array(
+        textBlock(ruleTitle, dynamic({"size": "Large", "weight": "Bolder"})),
+        textBlock(strcat(format_datetime(lastDay - 6d, 'yyyy-MM-dd'), ' to ', format_datetime(lastDay, 'yyyy-MM-dd')), dynamic({"spacing": "None"}))))),
+    (totals | project Currency, Seq = 2, Element = textBlock(
+        iff(Days == 0, 'No cost data for this week. Check that cost exports and hub ingestion are running.',
+            strcat(num(Cur), ' ', Currency, ', ', change(Cur, Prev), ' from ', num(Prev), ' ', Currency, ' the week before',
+                iff(Days < 7, strcat('. Incomplete: only ', Days, ' of 7 days have cost data'), ''))),
+        bag_pack('weight', 'Bolder', 'size', 'Medium', 'color', case(Days == 0, 'Warning', Cur > Prev * 1.05, 'Attention', Cur < Prev * 0.95, 'Good', 'Accent')))),
+    (totals
+        | extend Date = range(lastDay - 6d, lastDay, 1d)
+        | mv-expand Date to typeof(datetime)
+        | extend Name = format_datetime(Date, 'yyyy-MM-dd')
+        | join kind=leftouter days on Currency, Name
+        | extend Current = coalesce(Current, 0.0)
+        | join kind=inner (days | summarize Top = max(Current) by Currency) on Currency
+        | order by Date asc
+        | summarize Bars = make_list(bag_pack('x', format_datetime(Date, 'MM-dd'), 'y', Current)), Sparks = make_list(spark(Current, Top)) by Currency
+        | project Currency, Seq = 3, Element = bag_pack('type', 'Chart.VerticalBar', 'title', strcat('Daily cost (', Currency, ')'), 'color', 'categoricalBlue',
+            'data', Bars, 'fallback', textBlock(strcat_array(Sparks, ''), dynamic({"fontType": "Monospace"})))),
+    (ranked | distinct Currency, Seq, Section, Title, Color
+        | project Currency, Seq, Element = textBlock(Title, iff(Section in ('up', 'down'), bag_merge(section, bag_pack('color', Color)), section))),
+    (union breakdowns, rest
+        | order by Seq asc, Last asc, Current desc, Name asc
+        | summarize Bars = make_list(bag_pack('x', strcat(substring(Name, 0, 40), iff(isempty(Change), '', strcat(' (', Change, ')'))), 'y', Current)),
+            Lines = make_list(trim_end(' ', strcat(substring(plain(Name), 0, 60), ': ', num(Current), ' ', Change))) by Currency, Seq, Title, Color
+        | project Currency, Seq = Seq + 1, Element = bag_pack('type', 'Chart.HorizontalBar', 'title', strcat(Title, ' (', Currency, ')'), 'color', Color,
+            'data', Bars, 'fallback', textBlock(strcat_array(Lines, '\n\n'), dynamic({"fontType": "Monospace"})))),
+    (ranked | where Section in ('up', 'down')
+        | summarize Rows = make_list(tableRow(Name, num(Previous), num(Current), change(Current, Previous), dynamic({}), bag_merge(bold, bag_pack('color', Color))))
+            by Currency, Seq
+        | project Currency, Seq = Seq + 1, Element = bag_pack('type', 'Table', 'firstRowAsHeader', true, 'gridStyle', 'default',
+            'columns', dynamic([{"width": 4}, {"width": 2, "horizontalCellContentAlignment": "Right"}, {"width": 2, "horizontalCellContentAlignment": "Right"}, {"width": 2, "horizontalCellContentAlignment": "Right"}]),
+            'rows', array_concat(pack_array(tableRow(strcat('Resource (', Currency, ')'), 'Week before', 'This week', 'Change', bold, bold)), Rows))),
+    (totals | project Currency, Seq = 60, Element = textBlock('Alerts this week', bag_merge(section, dynamic({"color": "Warning"})))),
+    (totals | join kind=leftanti shownAlerts on $left.Currency == $right.Card | project Currency, Seq = 61, Element = textBlock('None', dynamic({}))),
+    (shownAlerts | where N <= 8
+        | order by N asc
+        | summarize Rows = make_list(tableRow(format_datetime(Day, 'MM-dd'), iff(isempty(Subject), '(unnamed)', Subject), strcat(num(Current), Unit),
+            iff(Baseline >= 0.01, strcat(num(Baseline), Unit), 'new'), dynamic({}), dynamic({}))) by Currency = Card
+        | project Currency, Seq = 61, Element = bag_pack('type', 'Table', 'firstRowAsHeader', true, 'gridStyle', 'default',
+            'columns', dynamic([{"width": 1}, {"width": 4}, {"width": 2, "horizontalCellContentAlignment": "Right"}, {"width": 2, "horizontalCellContentAlignment": "Right"}]),
+            'rows', array_concat(pack_array(tableRow('Day', 'Who or what', strcat('Cost (', Currency, ')'), 'Usual', bold, bold)), Rows))),
+    (shownAlerts | summarize Count = count() by Currency = Card | where Count > 8
+        | project Currency, Seq = 62, Element = textBlock(strcat('+', Count - 8, ' more'), dynamic({"isSubtle": true})));
+elements
+| join kind=inner totals on Currency
+| where Days > 0 or Seq <= 2
+| order by Seq asc
+| summarize Body = make_list(Element), Cur = take_any(Cur) by Currency
+| order by Cur desc
+| project Message = teamsMessage(Body)

@@ -1,0 +1,26 @@
+// Teams (Adaptive Card) building blocks. The layouts must match notify.py and digest.py: tests compare the two.
+let num = (v:real) {   // 1234.5 -> 1,234.50
+    strcat(iff(v < 0, '-', ''),
+        case(abs(v) >= 1e6 - 0.005, strcat(tolong(round(abs(v) * 100)) / 100000000, ',', substring(tostring(1000 + tolong(round(abs(v) * 100)) / 100000 % 1000), 1), ',',
+                substring(tostring(1000 + tolong(round(abs(v) * 100)) / 100 % 1000), 1)),
+            abs(v) >= 1e3 - 0.005, strcat(tolong(round(abs(v) * 100)) / 100000, ',', substring(tostring(1000 + tolong(round(abs(v) * 100)) / 100 % 1000), 1)),
+            tostring(tolong(round(abs(v) * 100)) / 100)),
+        '.', substring(tostring(100 + tolong(round(abs(v) * 100)) % 100), 1)) };
+let plain = (s:string) {   // names come from tags, so stop them being read as markdown or links
+    substring(replace_regex(trim(@'\s+', replace_regex(s, @'\s+', ' ')), @'([\\`*_~|\[\]<>])', @'\\\1'), 0, 200) };
+let change = (cur:real, prev:real) {
+    case(prev < 0.01, iff(cur >= 0.01, 'new', 'no change'),
+        abs(100 * (cur - prev) / prev) < 0.5, 'no change',
+        strcat(iff(cur > prev, '+', '-'), replace_regex(num(round(abs(100 * (cur - prev) / prev))), @'\.00$', ''), '%')) };
+let spark = (v:real, top:real) { iff(top > 0, substring('▁▂▃▄▅▆▇█', max_of(0, min_of(7, toint(v / top * 7.999))), 1), '▁') };
+let textBlock = (t:string, style:dynamic) { bag_merge(style, bag_pack('type', 'TextBlock', 'wrap', true, 'text', t)) };
+let cell = (t:string, style:dynamic) { bag_pack('type', 'TableCell', 'items', pack_array(textBlock(substring(plain(t), 0, 90), style))) };
+let tableRow = (a:string, b:string, c:string, d:string, style:dynamic, lastStyle:dynamic) {
+    bag_pack('type', 'TableRow', 'cells', pack_array(cell(a, style), cell(b, style), cell(c, style), cell(d, lastStyle))) };
+let teamsMessage = (body:dynamic) {
+    tostring(bag_pack('type', 'message', 'attachments', pack_array(bag_pack(
+        'contentType', 'application/vnd.microsoft.card.adaptive', 'contentUrl', dynamic(null),
+        'content', bag_merge(
+            bag_pack('type', 'AdaptiveCard', '$schema', 'http://adaptivecards.io/schemas/adaptive-card.json', 'version', '1.5',
+                'msteams', bag_pack('width', 'Full'), 'body', body),
+            iff(isempty(link), dynamic({}), bag_pack('actions', pack_array(bag_pack('type', 'Action.OpenUrl', 'title', 'Open dashboard', 'url', link))))))))) };

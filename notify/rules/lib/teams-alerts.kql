@@ -1,0 +1,32 @@
+// Alert rows -> one Teams message, or no row when there is nothing to report. Follows: <rule>(lagDays)
+| order by Current - Baseline desc, Subject asc
+| serialize N = row_number()
+| extend Top = todouble(series_stats_dynamic(TrendCosts)['max']), LastDay = array_length(TrendDays) - 1,
+    DriverList = iff(coalesce(array_length(Drivers), 0) > 0, Drivers, dynamic([{}]))
+| mv-apply with_itemindex = I D = TrendDays to typeof(datetime), C = TrendCosts to typeof(real) on (
+    extend C = round(coalesce(C, 0.0), 2)
+    | order by I asc
+    | summarize Bars = make_list(bag_pack('x', format_datetime(D, 'MM-dd'), 'y', C, 'color', iff(I == LastDay, 'attention', 'categoricalBlue'))),
+        Sparks = make_list(spark(C, Top)))
+| mv-apply with_itemindex = J Driver = DriverList on (
+    order by J asc
+    | summarize DriverText = strcat_array(make_list_if(strcat(iff(isempty(tostring(Driver.name)), 'Other', tostring(Driver.name)), ' +',
+        num(todouble(Driver.increase)), ' ', Currency), isnotnull(Driver.increase)), '; '))
+| extend Facts = array_concat(
+    pack_array(
+        bag_pack('title', iff(Currency == 'DBU', 'Usage that day', 'Cost that day'), 'value', strcat(num(Current), ' ', Currency)),
+        bag_pack('title', BaselineLabel, 'value', strcat(num(Baseline), ' ', Currency)),
+        bag_pack('title', 'Change', 'value', iff(Baseline >= 0.01, strcat(replace_string(replace_regex(num(round(Current / Baseline, 1)), '0$', ''), ',', ''), 'x'), 'new'))),
+    iff(isempty(DriverText), dynamic([]), pack_array(bag_pack('title', 'What went up', 'value', plain(DriverText)))))
+| extend Item = bag_pack('type', 'Container', 'separator', true, 'spacing', 'Medium', 'items', pack_array(
+    textBlock(plain(iff(isempty(Subject), '(unnamed)', Subject)), dynamic({"weight": "Bolder", "color": "Attention"})),
+    bag_pack('type', 'FactSet', 'facts', Facts),
+    bag_pack('type', 'Chart.VerticalBar', 'title', strcat('Daily ', iff(Currency == 'DBU', 'usage', 'cost'), ' (', Currency, ')'), 'showBarValues', false,
+        'data', Bars, 'fallback', bag_pack('type', 'TextBlock', 'fontType', 'Monospace', 'text', strcat_array(Sparks, '')))))
+| order by N asc
+| summarize Count = count(), Day = take_any(Day), Items = make_list_if(Item, N <= 5)
+| where Count > 0
+| project Message = teamsMessage(array_concat(pack_array(
+    textBlock(ruleTitle, dynamic({"size": "Large", "weight": "Bolder"})),
+    textBlock(strcat(Count, ' on ', format_datetime(Day, 'yyyy-MM-dd'), ' (UTC)', iff(Count > 5, ', showing the 5 largest', '')),
+        dynamic({"isSubtle": true, "spacing": "None"}))), Items))

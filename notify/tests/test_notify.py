@@ -14,7 +14,8 @@ import unittest
 import urllib.request
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parents[1] / "pipeline")]
+import build  # noqa: E402
 import digest  # noqa: E402
 import notify  # noqa: E402
 
@@ -137,6 +138,56 @@ class RuleTests(unittest.TestCase):
         messages = notify.digest_messages(self.rules["weekly-digest"], [], {"lagDays": 900}, "discord", None, self.query)
         self.assertIn("No cost data", messages[0]["embeds"][0]["description"])
 
+    def kql_messages(self, rule, rules=(), lag=None):
+        kql = build.compile_rule(rule, list(rules), lag).replace(build.LINK, "https://example.com/d")
+        return [json.loads(r["Message"]) for r in notify.run_query(EMULATOR, DB, kql, None, {"Message"})]
+
+    def test_pipeline_queries_build_the_same_cards(self):
+        """Data Factory runs KQL only, so the Teams layout exists twice: both must give the same card."""
+        rules, link = list(self.rules.values()), "https://example.com/d"
+        for rule in rules:
+            with self.subTest(rule["id"]):
+                want = (notify.digest_messages(rule, rules, {}, "teams", link, self.query) if rule.get("kind")
+                        else [notify.teams(rule, self.query(rule, {}), link)])
+                self.assertEqual(self.kql_messages(rule, rules), want)
+        self.assertEqual(self.kql_messages(self.rules["user-spike"], lag=900), [])   # nothing to report: no message
+        digest_rule = self.rules["weekly-digest"]
+        self.assertEqual(self.kql_messages(digest_rule, rules, 900),
+                         notify.digest_messages(digest_rule, rules, {"lagDays": 900}, "teams", link, self.query))
+
+    def test_pipeline_cards_with_awkward_rows(self):
+        rows = [row(f"@every|one [x](http://evil) `{i}`  \\ " + "n" * 500, Current=1234567.891 - i) for i in range(12)]
+        rows += [row("", Current=2.0, Baseline=0.0, Drivers=[], TrendCosts=[0.0] * 14 + [-3.0]),
+                 row("quote\" ' é", Current=1.5, Currency="DBU", Drivers=[{"name": "", "increase": 1000.0}])]
+        fake = lambda rows, columns, **kw: {"id": "fake", "title": "It's \"fake\"", "schedule": "daily", "enabled": True, "parameters": {"lagDays": 2}, **kw,
+            "query": "print R = parse_json(" + json.dumps(json.dumps(rows)) + ")\n| mv-expand R\n| project " + ", ".join(
+                f"{c} = " + (t if "(" in t else f"{t}(R.{c})") for c, t in columns.items())}
+        types = {"Subject": "tostring", "Day": "todatetime", "Current": "toreal", "Baseline": "toreal", "Currency": "tostring",
+                 "BaselineLabel": "tostring", "Drivers": "todynamic", "TrendDays": "todynamic", "TrendCosts": "todynamic"}
+        for part in (rows, rows[-2:], rows[-1:]):
+            rule = fake(part, types)
+            messages = self.kql_messages(rule)
+            self.assertEqual(messages, [notify.teams(rule, sorted(part, key=lambda r: r["Baseline"] - r["Current"]), "https://example.com/d")])
+            self.assertLessEqual(len(json.dumps(messages[0]).encode()), notify.TEAMS_MAX_BYTES)
+        # digest: one day of data only, long names, a leftover to add up, and more alerts than fit
+        day = DAY.date().isoformat()
+        item = lambda s, n, c, p: {"Section": s, "Name": n, "Current": c, "Previous": p, "Currency": "USD", "Day": day}
+        items = [item("total", "Total", 1000.0, 1040.0), item("day", day, 1000.0, 1040.0)]
+        items += [item(s, f"{i} [b] " + "n" * 400, 10.0 - i, 10.0 - i / 2) for s in ("service", "user", "down") for i in range(5)]
+        # parse_json reads a date-like name as a datetime, so turn it back into the text the real query returns
+        rule = fake(items, {"Section": "tostring", "Name": "replace_string(tostring(R.Name), 'T00:00:00.0000000Z', '')", "Current": "toreal", "Previous": "toreal", "Currency": "tostring", "Day": "todatetime"},
+                    id="fake-digest", kind="digest", schedule="weekly")
+        items.sort(key=lambda i: -abs(i["Current"] - i["Previous"]) if i["Section"] == "down" else -i["Current"])
+        alerts = fake(rows, types)
+        week = sorted(rows, key=lambda r: r["Baseline"] - r["Current"]) * 7
+        want = digest.teams(rule, digest.summarize(items, week, DAY.date()), notify.money, notify.plain, notify.sparkline, "https://example.com/d")
+        got = self.kql_messages(rule, [alerts])
+        # the fake alerts carry the same date on all 7 replays, so only the order between equal days differs
+        rows_of = lambda m: [b for b in m["attachments"][0]["content"]["body"] if b["type"] == "Table"].pop()["rows"]
+        self.assertEqual(len(rows_of(got[0])), 9)
+        rows_of(got[0])[:] = rows_of(want[0])[:] = []
+        self.assertEqual(got, want)
+
     def test_user_spike(self):
         rows = {r["Subject"]: r for r in self.run_rule("user-spike")}
         self.assertEqual(set(rows), {"ten@example.com", "spike@example.com", "new@example.com", "euro@example.com",
@@ -217,6 +268,10 @@ class MessageTests(unittest.TestCase):
         dbu = {**d[0], "alerts": [{**row("a"), "Currency": "DBU", "Current": 100.0, "Baseline": 0.0}]}
         self.assertEqual(digest.alert_rows(dbu)[1][1:], ("a", "100.00 DBU", "new"))   # never shown as money
         self.assertIn("None", json.dumps(digest.teams(self.rule, [{**d[0], "alerts": []}], *args[2:])[0]))
+
+    def test_pipeline_rules_are_up_to_date(self):
+        text = (Path(build.__file__).parent / "rules.json").read_text(encoding="utf-8")
+        self.assertEqual(text, build.build(), "run: python pipeline/build.py")
 
     def test_parameters_must_be_numbers(self):
         with self.assertRaises(ValueError):

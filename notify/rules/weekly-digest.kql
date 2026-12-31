@@ -32,3 +32,4 @@ union
         by Date = iff(Day > day - 7d, Day, Day + 7d), Currency
         | extend Section = 'day', Name = format_datetime(Date, 'yyyy-MM-dd'))
 | project Section, Name, Current = round(Current, 2), Previous = round(Previous, 2), Currency, Day = day
+| order by Section asc, iff(Section in ('up', 'down'), abs(Current - Previous), Current) desc, Name asc

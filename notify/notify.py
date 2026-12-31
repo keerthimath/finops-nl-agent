@@ -96,7 +96,7 @@ def describe(row: dict) -> dict:
 
 def sparkline(values: list[float]) -> str:
     top = max(values, default=0)
-    return "".join("▁▂▃▄▅▆▇█"[min(7, int(v / top * 7.999))] if top > 0 else "▁" for v in values)
+    return "".join("▁▂▃▄▅▆▇█"[max(0, min(7, int(v / top * 7.999)))] if top > 0 else "▁" for v in values)
 
 
 def plain(text: str) -> str:
