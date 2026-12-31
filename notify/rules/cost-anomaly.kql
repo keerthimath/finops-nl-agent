@@ -5,7 +5,7 @@
 let day = startofday(ago(lagDays * 1d));
 let startDay = day - historyDays * 1d;
 let daily = materialize(
-    Costs_v1_2()
+    hubCosts()
     | where ChargePeriodStart >= startDay and ChargePeriodStart < day + 1d and ChargeCategory == 'Usage'
     | summarize Cost = sum(EffectiveCost) by SubAccountId, SubAccountName, BillingCurrency, ServiceName, Day = startofday(ChargePeriodStart));
 let found = daily

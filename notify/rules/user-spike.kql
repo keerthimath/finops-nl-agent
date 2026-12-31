@@ -8,7 +8,7 @@ let ownerTags = dynamic(['creator', 'createdby', 'created-by', 'owner']);   // l
 let day = startofday(ago(lagDays * 1d));
 let startDay = day - historyDays * 1d;
 let daily = materialize(
-    Costs_v1_2()
+    hubCosts()
     | where ChargePeriodStart >= startDay and ChargePeriodStart < day + 1d
     | extend TagBag = todynamic(tolower(tostring(Tags)))
     | mv-apply OwnerTag = ownerTags to typeof(string) on (

@@ -1,6 +1,7 @@
 // A person's (or service principal's) Databricks usage is above THEIR OWN normal range. "User" = run_as: who the workload
 // ran as, which on shared or job compute says more than the cluster's Creator tag. How "normal" works: lib/spike.kql.
 // Amounts are DBUs, not money, and the same usage is also in Azure cost: never add the two together.
+// Rows have no subscription, so they can't be limited to one team: only the all-subscriptions channel gets this rule.
 // Off by default: needs the Databricks system.billing.usage export in Ingestion (the dashboard's DatabricksSystemTableFull).
 // Rows without run_as (Databricks fills it for some products only) are left out.
 // Parameters (from databricks-run-as-spike.json): sensitivity, historyDays, minHistoryDays, minIncrease (DBUs), lagDays

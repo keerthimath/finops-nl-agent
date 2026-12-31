@@ -5,7 +5,7 @@
 let ownerTags = dynamic(['creator', 'createdby', 'created-by', 'owner']);   // same order as user-spike.kql
 let day = startofday(ago(lagDays * 1d));
 let costs = materialize(
-    Costs_v1_2()
+    hubCosts()
     | where ChargePeriodStart >= day - 13d and ChargePeriodStart < day + 1d
     | extend TagBag = todynamic(tolower(tostring(Tags)))
     | mv-apply OwnerTag = ownerTags to typeof(string) on (

@@ -5,6 +5,7 @@
   "schedule": "daily",
   "channel": "finops",
   "enabled": false,
+  "allSubscriptionsOnly": true,
   "queryFiles": ["databricks-run-as-spike.kql", "lib/spike.kql"],
   "parameters": { "sensitivity": 1.5, "historyDays": 30, "minHistoryDays": 7, "minIncrease": 10.0, "lagDays": 2 }
 }

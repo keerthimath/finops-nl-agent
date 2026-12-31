@@ -15,6 +15,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.error
@@ -42,8 +43,27 @@ def load_rules(folder: Path = RULES) -> list[dict]:
     return rules
 
 
-def render_query(rule: dict, overrides: dict | None = None) -> str:
-    """Parameters become leading `let`s. Numbers only, so a config value can't inject KQL."""
+SCOPES = {"SubAccountId": r"/subscriptions/[\w-]+", "x_ResourceGroupName": r"[\w.()-]+"}   # column -> what a value looks like
+
+
+def scope_filter(values: list[str], column: str = "SubAccountId") -> str:
+    """Limits a rule to one team's costs: same column and values as in the RLS config (scripts/teams.yaml)."""
+    if column not in SCOPES:
+        raise ValueError(f"teams can be split by {' or '.join(SCOPES)}, not {column}")
+    if not values or not all(re.fullmatch(SCOPES[column], v, re.I) for v in values):
+        raise ValueError("a team needs one or more subscriptions (/subscriptions/<id>) or resource group names")
+    return f" | where tolower({column}) in (" + ", ".join(f"'{v.lower()}'" for v in values) + ")"
+
+
+def render_query(rule: dict, overrides: dict | None = None, scope: str = "") -> str:
+    """Parameters become leading `let`s. Numbers only, so a config value can't inject KQL.
+
+    Rules read costs only through hubCosts(), so scope limits everything in them, including "what is normal for others".
+    """
+    if re.search(r"\bCosts(_v\w+)?\(", rule["query"]):
+        raise ValueError(f"{rule['id']}: read costs with hubCosts(), so the rule can be limited to a team")
+    if scope and "hubCosts()" not in rule["query"]:
+        raise ValueError(f"{rule['id']}: can't be limited to a team")
     params = dict(rule["parameters"])
     for k, v in (overrides or {}).items():
         if k in params:
@@ -53,6 +73,7 @@ def render_query(rule: dict, overrides: dict | None = None) -> str:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not k.isidentifier():
             raise ValueError(f"{rule['id']}: parameter {k} must be a number")
         lets.append(f"let {k} = {v!r};" if isinstance(v, int) else f"let {k} = real({v!r});")
+    lets.append(f"let hubCosts = () {{ Costs_v1_2(){scope} }};")
     return "\n".join(lets) + "\n" + rule["query"]
 
 

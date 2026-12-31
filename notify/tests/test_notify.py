@@ -13,6 +13,7 @@ import threading
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parents[1] / "pipeline")]
 import build  # noqa: E402
@@ -138,8 +139,9 @@ class RuleTests(unittest.TestCase):
         messages = notify.digest_messages(self.rules["weekly-digest"], [], {"lagDays": 900}, "discord", None, self.query)
         self.assertIn("No cost data", messages[0]["embeds"][0]["description"])
 
-    def kql_messages(self, rule, rules=(), lag=None):
+    def kql_messages(self, rule, rules=(), lag=None, scope="", channel=""):
         kql = build.compile_rule(rule, list(rules), lag).replace(build.LINK, "https://example.com/d")
+        kql = kql.replace(build.SCOPE, scope).replace(build.CHANNEL, channel)
         return [json.loads(r["Message"]) for r in notify.run_query(EMULATOR, DB, kql, None, {"Message"})]
 
     def test_pipeline_queries_build_the_same_cards(self):
@@ -150,10 +152,52 @@ class RuleTests(unittest.TestCase):
                 want = (notify.digest_messages(rule, rules, {}, "teams", link, self.query) if rule.get("kind")
                         else [notify.teams(rule, self.query(rule, {}), link)])
                 self.assertEqual(self.kql_messages(rule, rules), want)
-        self.assertEqual(self.kql_messages(self.rules["user-spike"], lag=900), [])   # nothing to report: no message
+        self.assertEqual(self.kql_messages(self.rules["user-spike"], scope=notify.scope_filter(["/subscriptions/none"])), [])   # nothing to report: no message
         digest_rule = self.rules["weekly-digest"]
         self.assertEqual(self.kql_messages(digest_rule, rules, 900),
                          notify.digest_messages(digest_rule, rules, {"lagDays": 900}, "teams", link, self.query))
+
+    def test_team_channel_shows_only_its_subscriptions(self):
+        team = ["/subscriptions/Sub-Spike", "/subscriptions/sub-flat"]
+        scope = notify.scope_filter(team)
+        rules = [r for r in self.rules.values() if r["enabled"]]
+        scoped = lambda rule, params, columns=notify.COLUMNS: notify.run_query(EMULATOR, DB, notify.render_query(rule, params, scope), None, columns)
+        for rule in rules:
+            with self.subTest(rule["id"]):
+                got = self.kql_messages(rule, rules, scope=scope, channel=": Team A")
+                titled = {**rule, "title": rule["title"] + ": Team A"}
+                link = "https://example.com/d"
+                want = (notify.digest_messages(titled, rules, {}, "teams", link, scoped) if rule.get("kind")
+                        else [notify.teams(titled, scoped(rule, {}), link)])
+                self.assertEqual(got, want)
+                text = json.dumps(got)
+                self.assertIn("sub-spike" if rule["id"] != "user-spike" else "rg-spike", text)
+                for other in ("example.com\"", "users", "sub-drop", "sub-growing", "sub-weekly", "EUR"):
+                    self.assertNotIn(other, text)
+        # the digest's total is that of the team's subscriptions
+        total = next(r for r in scoped(self.rules["weekly-digest"], {}, digest.COLUMNS) if r["Section"] == "total")
+        self.assertAlmostEqual(total["Current"], sum(c for o, s, *_, c, _ in fake_costs() if s in ("sub-spike", "sub-flat") and -6 <= o <= 0), delta=0.1)
+        # someone new is compared with their own team only: 20 a day is ordinary among all users, not among small ones
+        nobody = notify.scope_filter(["/subscriptions/none"])
+        self.assertEqual(self.kql_messages(self.rules["user-spike"], scope=nobody), [])
+        with self.assertRaises(SystemExit):   # scope left out: no query, rather than everyone's costs
+            notify.run_query(EMULATOR, DB, build.compile_rule(self.rules["user-spike"], []), None, {"Message"})
+
+    def test_team_split_by_resource_group(self):
+        scope = notify.scope_filter(["rg-SPIKE"], "x_ResourceGroupName")
+        for name in ("user-spike", "cost-anomaly", "weekly-digest"):
+            text = json.dumps(self.kql_messages(self.rules[name], [r for r in self.rules.values() if r["enabled"]], scope=scope))
+            self.assertIn("spike", text)
+            for other in ("rg-flat", "rg-users", "sub-flat", "sub-drop", "EUR"):
+                self.assertNotIn(other, text)
+
+    def test_missing_data_is_reported(self):
+        scope = notify.scope_filter(["/subscriptions/sub-flat"])
+        for name in ("user-spike", "cost-anomaly"):
+            for limit in ("", scope):
+                got = self.kql_messages(self.rules[name], lag=500, scope=limit, channel=": Team A")
+                self.assertEqual(len(got), 1)
+                self.assertIn("Could not check: " + self.rules[name]["title"] + ": Team A", json.dumps(got))
 
     def test_pipeline_cards_with_awkward_rows(self):
         rows = [row(f"@every|one [x](http://evil) `{i}`  \\ " + "n" * 500, Current=1234567.891 - i) for i in range(12)]
@@ -273,6 +317,38 @@ class MessageTests(unittest.TestCase):
     def test_pipeline_rules_are_up_to_date(self):
         text = (Path(build.__file__).parent / "rules.json").read_text(encoding="utf-8")
         self.assertEqual(text, build.build(), "run: python pipeline/build.py")
+
+    def test_team_scope_rules(self):
+        for bad in ([], ["aaaa"], ["/subscriptions/a') or (1==1"], [""]):
+            with self.assertRaises(ValueError):
+                notify.scope_filter(bad)
+        for bad in ([], ["a') or (1==1"], ["/subscriptions/a"]):
+            with self.assertRaises(ValueError):
+                notify.scope_filter(bad, "x_ResourceGroupName")
+        with self.assertRaises(ValueError):
+            notify.scope_filter(["a"], "Tags")
+        rules = {r["id"]: r for r in notify.load_rules()}
+        with self.assertRaises(ValueError):   # no subscription in that data
+            notify.render_query(rules["databricks-run-as-spike"], scope=notify.scope_filter(["/subscriptions/a"]))
+        with self.assertRaises(ValueError):   # reads costs around the filter
+            notify.render_query({**self.rule, "query": "Costs() | count"})
+        # switched on, the Databricks rule must not reach a team's digest
+        on = [{**r, "enabled": True} for r in rules.values()]
+        with mock.patch.object(notify, "load_rules", lambda: on):
+            built = {r["id"]: r for r in json.loads(build.build())}
+        self.assertTrue(built["databricks-run-as-spike"]["allSubscriptionsOnly"])
+        self.assertIn("DatabricksSystemTableFull", built["weekly-digest"]["query"])
+        self.assertNotIn("DatabricksSystemTableFull", built["weekly-digest"]["teamQuery"])
+
+    @unittest.skipUnless((Path(build.__file__).resolve().parents[2] / "scripts" / "gen_rls.py").exists(), "outside the repo")
+    def test_channels_from_the_rls_config(self):
+        example = str(Path(build.__file__).resolve().parents[2] / "scripts" / "teams.example.yaml")
+        found = build.channels(example, [])["parameters"]["channels"]["value"]
+        self.assertEqual([(c["id"], c["allSubscriptions"], len(c["scopes"])) for c in found],
+                         [("all", True, 0), ("team-a", False, 2), ("team-b", False, 1)])
+        self.assertEqual([c["id"] for c in build.channels(example, ["team-b"])["parameters"]["channels"]["value"]], ["all", "team-b"])
+        with self.assertRaises(SystemExit):
+            build.channels(example, ["nope"])
 
     def test_parameters_must_be_numbers(self):
         with self.assertRaises(ValueError):
