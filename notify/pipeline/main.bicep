@@ -47,6 +47,9 @@ type channelType = {
 @description('Optional. Teams channels to post to. Default: one channel with all subscriptions.')
 param channels channelType[] = [{ id: 'all', name: '', allSubscriptions: true, scopeColumn: 'SubAccountId', scopes: [] }]
 
+@description('Optional. Ids of the channels whose Teams workflow saves the weekly report as a file (see save-report-to-files.md).')
+param reportChannels string[] = []
+
 @description('Optional. Name of the secret that holds the webhook URL. Team channels add -<channel id>.')
 param secretName string = 'notifications-webhook'
 
@@ -102,8 +105,9 @@ var jobs = flatten(map(filter(channels, c => c.allSubscriptions || !empty(c.scop
     title: '${r.title}${empty(c.name) ? '' : ': ${c.name}'}'
     schedule: r.schedule
     reportToAll: c.id != 'all' && contains(map(channels, x => x.id), 'all') // who hears about a message that can't be delivered
-    query: replace(replace(replace(c.allSubscriptions ? r.query : (any(r).?teamQuery ?? r.query),
+    query: replace(replace(replace(replace(c.allSubscriptions ? r.query : (any(r).?teamQuery ?? r.query),
       '__DASHBOARD_LINK__', link),
+      '__REPORT__', contains(reportChannels, c.id) ? 'true' : 'false'),
       '__CHANNEL__', empty(c.name) ? '' : ': ${replace(replace(c.name, '\\', ''), '"', '')}'),
       '__SCOPE__', c.allSubscriptions ? '' : ' | where tolower(${c.scopeColumn}) in (\'${join(map(c.scopes, s => toLower(replace(replace(s, '\\', ''), '\'', ''))), '\', \'')}\')')
   }

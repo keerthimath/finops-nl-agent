@@ -139,9 +139,9 @@ class RuleTests(unittest.TestCase):
         messages = notify.digest_messages(self.rules["weekly-digest"], [], {"lagDays": 900}, "discord", None, self.query)
         self.assertIn("No cost data", messages[0]["embeds"][0]["description"])
 
-    def kql_messages(self, rule, rules=(), lag=None, scope="", channel=""):
+    def kql_messages(self, rule, rules=(), lag=None, scope="", channel="", report="false"):
         kql = build.compile_rule(rule, list(rules), lag).replace(build.LINK, "https://example.com/d")
-        kql = kql.replace(build.SCOPE, scope).replace(build.CHANNEL, channel)
+        kql = kql.replace(build.SCOPE, scope).replace(build.CHANNEL, channel).replace(build.REPORT, report)
         return [json.loads(r["Message"]) for r in notify.run_query(EMULATOR, DB, kql, None, {"Message"})]
 
     def test_pipeline_queries_build_the_same_cards(self):
@@ -191,6 +191,36 @@ class RuleTests(unittest.TestCase):
             for other in ("rg-flat", "rg-users", "sub-flat", "sub-drop", "EUR"):
                 self.assertNotIn(other, text)
 
+    def test_report(self):
+        sys.path.insert(0, str(Path(build.__file__).resolve().parents[1] / "samples"))
+        import report_sample as sample
+        get = lambda **kw: notify.run_query(EMULATOR, DB, sample.query(**kw), None, {"Name", "Html"})
+        evil = '<script>alert(1)</script>"&'
+        rows = [("total", "Total", 30.0, 10.0), ("day", "2026-10-15", 30.0, 10.0), ("user", evil, 10.0, 10.0), ("up", evil, 30.0, 10.0)]
+        (found,) = get(rows=rows, alerts=[("2026-10-15", 1, evil, 30.0, 10.0)], title="Digest: a/b " + evil)
+        self.assertNotIn("<script", found["Html"])
+        self.assertEqual(found["Html"].count("&lt;script&gt;alert(1)&lt;/script&gt;&quot;&amp;"), 5)
+        self.assertNotRegex(found["Name"], r'[\\/:*?"<>|#%&]')
+        self.assertIn("only 1 of 7 days", found["Html"])
+        self.assertIn(">20.00<", found["Html"])   # untagged = total - listed users
+        self.assertEqual(get(rows=[], alerts=[]), [])   # no data: no file; the message says why
+
+    def test_digest_carries_the_report(self):
+        rules, rule = [r for r in self.rules.values() if r["enabled"]], self.rules["weekly-digest"]
+        for scope in ("", notify.scope_filter(["/subscriptions/sub-spike", "/subscriptions/sub-flat"])):
+            cards = self.kql_messages(rule, rules, scope=scope)
+            found = self.kql_messages(rule, rules, scope=scope, report="true")
+            reports = [m.pop("report") for m in found]
+            self.assertEqual(found, cards)   # the card itself doesn't change
+            self.assertEqual(len({r["name"] for r in reports}), len(cards))
+            self.assertIn("sub-spike", reports[0]["html"])
+            if scope:
+                for other in ("example.com", "rg-users", "sub-drop", "sub-growing", "sub-weekly", "EUR"):
+                    self.assertNotIn(other, reports[0]["html"])
+            else:
+                self.assertIn("newsmall@example.com", reports[0]["html"])   # beyond the card's top 5
+        self.assertNotIn("report", self.kql_messages(rule, rules, 900, report="true")[0])   # no data: no file
+
     def test_missing_data_is_reported(self):
         scope = notify.scope_filter(["/subscriptions/sub-flat"])
         for name in ("user-spike", "cost-anomaly"):
@@ -220,7 +250,7 @@ class RuleTests(unittest.TestCase):
         items += [item(s, f"{i} [b] " + "n" * 400, 10.0 - i, 10.0 - i / 2) for s in ("service", "user", "down") for i in range(5)]
         # parse_json reads a date-like name as a datetime, so turn it back into the text the real query returns
         rule = fake(items, {"Section": "tostring", "Name": "replace_string(tostring(R.Name), 'T00:00:00.0000000Z', '')", "Current": "toreal", "Previous": "toreal", "Currency": "tostring", "Day": "todatetime"},
-                    id="fake-digest", kind="digest", schedule="weekly")
+                    id="fake-digest", kind="digest", schedule="weekly", parameters={"lagDays": 2, "topItems": 5})
         items.sort(key=lambda i: -abs(i["Current"] - i["Previous"]) if i["Section"] == "down" else -i["Current"])
         alerts = fake(rows, types)
         week = sorted(rows, key=lambda r: r["Baseline"] - r["Current"]) * 7

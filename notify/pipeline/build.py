@@ -15,7 +15,8 @@ sys.path.insert(0, str(HERE.parent))
 import notify  # noqa: E402
 
 # filled in by main.bicep, per channel. A query whose SCOPE isn't filled in doesn't run, so it can't show too much.
-LINK, SCOPE, CHANNEL = "__DASHBOARD_LINK__", "__SCOPE__", "__CHANNEL__"
+LINK, SCOPE, CHANNEL, REPORT = "__DASHBOARD_LINK__", "__SCOPE__", "__CHANNEL__", "__REPORT__"
+REPORT_ITEMS = 15   # rows per section in the report file; the card shows the rule's topItems
 
 
 def function(rule: dict) -> str:
@@ -39,8 +40,13 @@ def compile_rule(rule: dict, rules: list[dict], lag: int | None = None) -> str:
     else:
         daily = [r for r in rules if r["enabled"] and r["schedule"] == "daily"]
         calls = [f"({r['id'].replace('-', '_')}({lag + back}) | extend RuleNo = {i})" for i, r in enumerate(daily) for back in range(7)]
-        kql = (head + "".join(map(function, daily)) + function(rule) + f"let lag = {lag};\nlet items = materialize({name}(lag));\n"
-               + "let weekAlerts = union\n    " + ",\n    ".join(calls) + ";\n" + lib("teams-digest.kql"))
+        longer = {**rule, "parameters": {**rule["parameters"], "topItems": REPORT_ITEMS}}
+        kql = (head + "".join(map(function, daily)) + function(longer) + f"let lag = {lag};\nlet withReport = {REPORT};\n"
+               + f"let reportItems = materialize({name}(lag));\n"
+               + "let items = materialize(reportItems\n    | order by Section asc, Currency asc, iff(Section in ('up', 'down'), abs(Current - Previous), Current) desc, Name asc\n"
+               + "    | extend Rank = row_number(1, prev(Section) != Section or prev(Currency) != Currency)\n"
+               + f"    | where Rank <= {rule['parameters']['topItems']} or Section == 'day' | project-away Rank);\n"
+               + "let weekAlerts = materialize(union\n    " + ",\n    ".join(calls) + ");\n" + lib("report.kql") + lib("teams-digest.kql"))
     kql = "\n".join(line for line in kql.splitlines() if not line.lstrip().startswith("//")) + "\n"
     if "@{" in kql:
         raise SystemExit(f"{rule['id']}: Data Factory would read '@{{' in the query as an expression")

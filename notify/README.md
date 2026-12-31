@@ -59,6 +59,12 @@ scheduled time.
    Expected with RLS set up: a team's digest total matches what a member of that team sees for the same week.
 5. Start the triggers `notifications_daily` and `notifications_weekly`.
 
+## Save the weekly report as a file (optional)
+
+The digest can carry a longer report, which the same Teams workflow saves to the channel's Files. Change the workflow first
+(`save-report-to-files.md`), then add `-p reportChannels='["<channel id>"]'` to every deployment. Without it, messages don't
+change. The file holds the same costs as the card, with up to 15 rows per section: whoever can open the channel's Files can read it.
+
 ## After a hub upgrade
 
 - Check that both triggers are in the state you want: deploying the hub starts every trigger in its Data Factory.

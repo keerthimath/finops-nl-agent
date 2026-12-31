@@ -1,5 +1,5 @@
 // Digest rows + the week's alerts -> one Teams message per currency. Every card element is a row with a position (Seq).
-// Expects: lag, items = digest rows, weekAlerts = the daily rules' rows for the 7 days (RuleNo = rule order).
+// Expects: lag, withReport, reports (report.kql), items = digest rows, weekAlerts = the daily rules' rows for the 7 days (RuleNo = rule order).
 let lastDay = startofday(ago(lag * 1d));
 let bold = dynamic({"weight": "Bolder"});
 let section = dynamic({"weight": "Bolder", "separator": true});
@@ -82,4 +82,8 @@ elements
 | order by Seq asc
 | summarize Body = make_list(Element), Cur = take_any(Cur) by Currency
 | order by Cur desc
-| project Message = teamsMessage(Body)
+| project Currency, Cur, Message = teamsMessage(Body)
+| join kind=leftouter (reports | where withReport) on Currency
+| order by Cur desc
+| project Message = iff(isempty(Html), Message,   // an extra field beside the card, for the Teams workflow to save as a file
+    strcat(substring(Message, 0, strlen(Message) - 1), ',"report":', tostring(bag_pack('name', Name, 'html', Html)), '}'))
