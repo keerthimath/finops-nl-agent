@@ -1,0 +1,10 @@
+{
+  "id": "weekly-digest",
+  "title": "Weekly cost digest",
+  "kind": "digest",
+  "severity": "info",
+  "schedule": "weekly",
+  "channel": "finops",
+  "enabled": true,
+  "parameters": { "topItems": 5, "minChange": 1.0, "lagDays": 2 }
+}

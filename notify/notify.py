@@ -3,7 +3,8 @@
 
     python notify.py --cluster https://<cluster>.<region>.kusto.windows.net                 # print messages only
     python notify.py --cluster ... --target discord --send                                  # post (DISCORD_WEBHOOK_URL)
-    python notify.py --cluster ... --rule user-spike --set minDailyCost=20                  # try another threshold
+    python notify.py --cluster ... --rule user-spike --set sensitivity=2                    # try another setting
+    python notify.py --cluster ... --schedule weekly                                        # the weekly digest
 
 Every rule returns the same columns (COLUMNS), so a new alert is two files and a new channel is one template.
 Reads only. Nothing is posted without --send. Signs in with `az login`.
@@ -11,6 +12,7 @@ Reads only. Nothing is posted without --send. Signs in with `az login`.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import subprocess
@@ -18,6 +20,8 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+import digest
 
 RULES = Path(__file__).resolve().parent / "rules"
 COLUMNS = {"Subject", "Day", "Current", "Baseline", "Currency", "BaselineLabel", "Drivers", "TrendDays", "TrendCosts"}
@@ -31,7 +35,8 @@ def load_rules(folder: Path = RULES) -> list[dict]:
     rules = []
     for f in sorted(folder.glob("*.json")):
         rule = json.loads(f.read_text(encoding="utf-8"))
-        rule["query"] = f.with_suffix(".kql").read_text(encoding="utf-8")
+        files = rule.get("queryFiles", [f.with_suffix(".kql").name])
+        rule["query"] = "".join((folder / name).read_text(encoding="utf-8") for name in files)
         rules.append(rule)
     return rules
 
@@ -50,7 +55,7 @@ def render_query(rule: dict, overrides: dict | None = None) -> str:
     return "\n".join(lets) + "\n" + rule["query"]
 
 
-def run_query(cluster: str, database: str, kql: str, token: str | None) -> list[dict]:
+def run_query(cluster: str, database: str, kql: str, token: str | None, columns: set[str] = COLUMNS) -> list[dict]:
     req = urllib.request.Request(
         cluster.rstrip("/") + "/v1/rest/query", method="POST",
         data=json.dumps({"db": database, "csl": kql, "properties": {"Options": {"request_readonly": True}}}).encode(),
@@ -68,7 +73,7 @@ def run_query(cluster: str, database: str, kql: str, token: str | None) -> list[
         for k in ("Drivers", "TrendDays", "TrendCosts"):
             if isinstance(row.get(k), str):
                 row[k] = json.loads(row[k]) if row[k] else []
-    if missing := COLUMNS - set(names):
+    if missing := columns - set(names):
         raise SystemExit(f"rule must return {', '.join(sorted(missing))}")
     return rows
 
@@ -82,6 +87,7 @@ def describe(row: dict) -> dict:
     cur, base = row["Current"], row["Baseline"]
     change = f"{cur / base:.1f}x" if base >= 0.01 else "new"
     return {"subject": row["Subject"] or "(unnamed)", "change": change,
+            "current_label": "Usage that day" if row["Currency"] == "DBU" else "Cost that day",
             "current": money(cur, row["Currency"]), "baseline": money(base, row["Currency"]),
             "baseline_label": row["BaselineLabel"],
             "drivers": [f"{d['name'] or 'Other'} +{money(d['increase'], row['Currency'])}" for d in row["Drivers"] or []],
@@ -95,7 +101,7 @@ def sparkline(values: list[float]) -> str:
 
 def plain(text: str) -> str:
     """Names come from tags, so stop them being read as markdown or links."""
-    return "".join("\\" + c if c in r"\`*_~|[]()<>#" else c for c in " ".join(str(text).split()))[:200]
+    return "".join("\\" + c if c in r"\`*_~|[]<>" else c for c in " ".join(str(text).split()))[:200]
 
 
 # ---- templates ---------------------------------------------------------------------------------------------------
@@ -103,7 +109,7 @@ def discord(rule: dict, rows: list[dict], link: str | None = None) -> dict:
     embeds = []
     for row in rows[:MAX_ITEMS]:
         d = describe(row)
-        fields = [{"name": "Cost that day", "value": d["current"], "inline": True},
+        fields = [{"name": d["current_label"], "value": d["current"], "inline": True},
                   {"name": d["baseline_label"], "value": d["baseline"], "inline": True},
                   {"name": "Change", "value": d["change"], "inline": True}]
         if d["drivers"]:
@@ -123,14 +129,14 @@ def teams(rule: dict, rows: list[dict], link: str | None = None, items: int = MA
                      + (f", showing the {items} largest" if len(rows) > items else "")}]
     for row in rows[:items]:
         d = describe(row)
-        facts = [{"title": "Cost that day", "value": d["current"]}, {"title": d["baseline_label"], "value": d["baseline"]},
+        facts = [{"title": d["current_label"], "value": d["current"]}, {"title": d["baseline_label"], "value": d["baseline"]},
                  {"title": "Change", "value": d["change"]}]
         if d["drivers"]:
             facts.append({"title": "What went up", "value": plain("; ".join(d["drivers"]))})
         body.append({"type": "Container", "separator": True, "spacing": "Medium", "items": [
             {"type": "TextBlock", "weight": "Bolder", "color": "Attention", "wrap": True, "text": plain(d["subject"])},
             {"type": "FactSet", "facts": facts},
-            {"type": "Chart.VerticalBar", "title": f"Daily cost ({row['Currency']})", "showBarValues": False,
+            {"type": "Chart.VerticalBar", "title": f"Daily {'usage' if row['Currency'] == 'DBU' else 'cost'} ({row['Currency']})", "showBarValues": False,
              "data": [{"x": x[5:], "y": y} for x, y in d["trend"]],
              # clients that can't draw charts show this instead
              "fallback": {"type": "TextBlock", "fontType": "Monospace", "text": sparkline([c for _, c in d["trend"]])}}]})
@@ -159,11 +165,26 @@ def post(url: str, message: dict) -> None:
         raise SystemExit(f"can't reach the channel: {exc.reason}") from None
 
 
+def week_alerts(rules: list[dict], lag: int, query) -> list[dict]:
+    """What the enabled daily rules would have reported on each of the digest's 7 days, newest first."""
+    return [row for back in range(7) for r in rules if r["enabled"] and r["schedule"] == "daily"
+            for row in query(r, {"lagDays": lag + back}, COLUMNS)]
+
+
+def digest_messages(rule: dict, rules: list[dict], overrides: dict, target: str, link: str | None, query) -> list[dict]:
+    lag = int(overrides.get("lagDays", rule["parameters"]["lagDays"]))
+    end = dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=lag)
+    rows = query(rule, overrides, digest.COLUMNS)
+    digests = digest.summarize(rows, week_alerts(rules, lag, query) if rows else [], end)
+    return digest.TEMPLATES[target](rule, digests, money, plain, sparkline, link)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--cluster", default=os.environ.get("ADX_CLUSTER_URI"))
     ap.add_argument("--database", default=os.environ.get("ADX_DATABASE", "Hub"))
-    ap.add_argument("--rule", action="append", help="rule id (default: all enabled)")
+    ap.add_argument("--rule", action="append", help="rule id (default: all enabled ones for --schedule)")
+    ap.add_argument("--schedule", choices=("daily", "weekly"), default="daily")
     ap.add_argument("--set", action="append", default=[], metavar="NAME=NUMBER", help="override a rule parameter")
     ap.add_argument("--target", choices=TEMPLATES, default="discord")
     ap.add_argument("--link", help="dashboard URL to link to")
@@ -178,7 +199,7 @@ def main(argv=None) -> int:
     rules = load_rules()
     if unknown := set(a.rule or []) - {r["id"] for r in rules}:
         ap.error(f"unknown rule: {', '.join(unknown)}")
-    chosen = [r for r in rules if (r["id"] in a.rule if a.rule else r["enabled"])]
+    chosen = [r for r in rules if (r["id"] in a.rule if a.rule else r["enabled"] and r["schedule"] == a.schedule)]
     overrides = dict(s.split("=", 1) for s in a.set)
     if unused := set(overrides) - {p for r in chosen for p in r["parameters"]}:
         ap.error(f"unknown parameter: {', '.join(unused)}")
@@ -189,8 +210,16 @@ def main(argv=None) -> int:
         if done.returncode:
             raise SystemExit(f"az login needed: {done.stderr.strip()[:300]}")
         token = done.stdout.strip()
+
+    def query(rule, params, columns):
+        return run_query(a.cluster, a.database, render_query(rule, params), token, columns)
+
     for rule in chosen:
-        rows = run_query(a.cluster, a.database, render_query(rule, overrides), token)
+        if rule.get("kind") == "digest":
+            for message in digest_messages(rule, rules, overrides, a.target, a.link, query):
+                post(url, message) if a.send else print(json.dumps(message, indent=2, ensure_ascii=False))
+            continue
+        rows = query(rule, overrides, COLUMNS)
         print(f"{rule['id']}: {len(rows)} alert(s)", file=sys.stderr)
         if rows:
             message = TEMPLATES[a.target](rule, rows, a.link)

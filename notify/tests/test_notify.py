@@ -15,6 +15,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import digest  # noqa: E402
 import notify  # noqa: E402
 
 EMULATOR = os.environ.get("KUSTO_EMULATOR", "http://127.0.0.1:8080")
@@ -25,8 +26,8 @@ DAY = dt.datetime.now(dt.timezone.utc).replace(hour=0, minute=0, second=0, micro
 RESOURCE_GROUPS = {"sub-spike": "RG-Spike", "sub-flat": "rg-flat", "users": "rg-users"}   # by subscription
 
 
-def mgmt(csl):
-    req = urllib.request.Request(EMULATOR + "/v1/rest/mgmt", data=json.dumps({"db": DB, "csl": csl}).encode(),
+def mgmt(csl, db=DB):
+    req = urllib.request.Request(EMULATOR + "/v1/rest/mgmt", data=json.dumps({"db": db, "csl": csl}).encode(),
                                  headers={"Content-Type": "application/json"})
     return json.load(urllib.request.urlopen(req, timeout=60))
 
@@ -81,17 +82,60 @@ class RuleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         mgmt(".drop table FakeCosts ifexists")
-        mgmt(".create table FakeCosts (ChargePeriodStart:datetime, SubAccountId:string, SubAccountName:string, Tags:dynamic, x_ResourceGroupName:string,"
+        mgmt(".create table FakeCosts (ChargePeriodStart:datetime, SubAccountId:string, SubAccountName:string, Tags:dynamic, x_ResourceGroupName:string, ResourceName:string,"
              " ServiceName:string, ChargeCategory:string, EffectiveCost:real, BillingCurrency:string)")
         lines = [json.dumps({"ChargePeriodStart": (DAY + dt.timedelta(days=o)).isoformat(), "SubAccountId": "/subscriptions/" + s,
-                             "SubAccountName": s, "Tags": t, "x_ResourceGroupName": RESOURCE_GROUPS.get(s, ""), "ServiceName": v, "ChargeCategory": "Usage", "EffectiveCost": c,
+                             "SubAccountName": s, "Tags": t, "x_ResourceGroupName": RESOURCE_GROUPS.get(s, ""), "ResourceName": f"{s}-{v}", "ServiceName": v, "ChargeCategory": "Usage", "EffectiveCost": c,
                              "BillingCurrency": u}) for o, s, t, v, c, u in fake_costs()]
         mgmt(".ingest inline into table FakeCosts with (format=multijson) <|\n" + "\n".join(lines))
         mgmt(".create-or-alter function Costs_v1_2() { FakeCosts }")
         cls.rules = {r["id"]: r for r in notify.load_rules()}
 
+        if not any(r[0] == "Ingestion" for r in mgmt(".show databases")["Tables"][0]["Rows"]):
+            mgmt(".create database Ingestion volatile")
+        mgmt(".drop table DatabricksSystemTableFull ifexists", "Ingestion")
+        mgmt(".create table DatabricksSystemTableFull (usage_start_time:datetime, usage_date:datetime, usage_quantity:decimal,"
+             " usage_unit:string, billing_origin_product:string, identity_metadata:dynamic)", "Ingestion")
+        usage = [(o, who, unit, 100 if who == "Heavy@example.com" and o == 0 else 20) for o in range(-30, 1)
+                 for who, unit in (("Heavy@example.com", "DBU"), ("even@example.com", "DBU"), (None, "DBU"))]
+        usage.append((0, "even@example.com", "GB", 5000))   # not DBUs
+        mgmt(".ingest inline into table DatabricksSystemTableFull with (format=multijson) <|\n" + "\n".join(json.dumps({
+            "usage_start_time": (DAY + dt.timedelta(days=o, hours=5)).isoformat(), "usage_quantity": n, "usage_unit": unit,
+            "billing_origin_product": "JOBS", "identity_metadata": {"run_as": who}}) for o, who, unit, n in usage), "Ingestion")
+
+    def query(self, rule, params, columns=notify.COLUMNS):
+        return notify.run_query(EMULATOR, DB, notify.render_query(rule, params), None, columns)
+
     def run_rule(self, name, **params):
-        return notify.run_query(EMULATOR, DB, notify.render_query(self.rules[name], params), None)
+        return self.query(self.rules[name], params)
+
+    def test_databricks_run_as(self):
+        rows = self.run_rule("databricks-run-as-spike")
+        self.assertEqual([(r["Subject"], r["Current"], r["Baseline"], r["Currency"]) for r in rows],
+                         [("heavy@example.com", 100, 20, "DBU")])
+        self.assertEqual(notify.describe(rows[0])["current_label"], "Usage that day")
+
+    def test_weekly_digest(self):
+        rule = self.rules["weekly-digest"]
+        rows = self.query(rule, {}, digest.COLUMNS)
+        expected = {w: sum(c for o, *_, c, cur in fake_costs() if cur == "USD" and -6 - 7 * w <= o <= -7 * w) for w in (0, 1)}
+        total = next(r for r in rows if r["Section"] == "total" and r["Currency"] == "USD")
+        self.assertAlmostEqual(total["Current"], expected[0], delta=0.1)
+        self.assertAlmostEqual(total["Previous"], expected[1], delta=0.1)
+        self.assertAlmostEqual(sum(r["Current"] for r in rows if r["Section"] == "day" and r["Currency"] == "USD"),
+                               total["Current"], delta=0.1)
+        self.assertEqual(sum(r["Section"] == "service" and r["Currency"] == "USD" for r in rows), 4)
+        self.assertIn("sub-drop-Storage (sub-drop)", " ".join(r["Name"].replace("(no resource group)", "sub-drop")
+                                                             for r in rows if r["Section"] == "down"))
+        for target in ("discord", "teams"):
+            messages = notify.digest_messages(rule, list(self.rules.values()), {}, target, None, self.query)
+            self.assertEqual(len(messages), 2)   # USD and EUR are never added up
+            self.assertIn("ten@example.com", json.dumps(messages[0]))   # the week's alerts are listed
+            self.assertLessEqual(max(len(json.dumps(m).encode()) for m in messages), notify.TEAMS_MAX_BYTES)
+
+    def test_weekly_digest_without_data(self):
+        messages = notify.digest_messages(self.rules["weekly-digest"], [], {"lagDays": 900}, "discord", None, self.query)
+        self.assertIn("No cost data", messages[0]["embeds"][0]["description"])
 
     def test_user_spike(self):
         rows = {r["Subject"]: r for r in self.run_rule("user-spike")}
@@ -148,6 +192,21 @@ class MessageTests(unittest.TestCase):
         self.assertLessEqual(len(json.dumps(m).encode()), notify.TEAMS_MAX_BYTES)
         charts = [i for b in m["attachments"][0]["content"]["body"] for i in b.get("items", []) if i["type"].startswith("Chart")]
         self.assertTrue(charts and all("fallback" in c for c in charts))
+
+    def test_digest_limits_and_gaps(self):
+        day = "2026-12-29T00:00:00Z"
+        item = lambda s, n, c, p: {"Section": s, "Name": n, "Current": c, "Previous": p, "Currency": "USD", "Day": day}
+        rows = [item("total", "Total", 100.0, 50.0), item("day", "2026-12-29", 100.0, 50.0)]
+        rows += [item(s, f"`@everyone` {i} " + "n" * 400, 10.0, 5.0) for s in ("service", "resourceGroup", "user", "up", "down") for i in range(5)]
+        d = digest.summarize(rows, [row("n" * 500)] * 30, dt.date(2026, 12, 29))
+        self.assertIn("only 1 of 7 days", digest.headline(d[0], notify.money))
+        self.assertEqual(digest.breakdown(d[0], "service")[-1], ("Everything else", 50.0, ""))
+        args = (self.rule, d, notify.money, notify.plain, notify.sparkline)
+        e = digest.discord(*args)[0]["embeds"][0]
+        self.assertLessEqual(max(len(f["value"]) for f in e["fields"]), 1024)
+        self.assertLessEqual(len(e["title"] + e["description"] + e["footer"]["text"]) + sum(len(f["name"] + f["value"]) for f in e["fields"]), 6000)
+        self.assertTrue(all(f["value"].count("```") in (0, 2) for f in e["fields"]))
+        self.assertLessEqual(len(json.dumps(digest.teams(*args)[0]).encode()), notify.TEAMS_MAX_BYTES)
 
     def test_parameters_must_be_numbers(self):
         with self.assertRaises(ValueError):

@@ -1,0 +1,42 @@
+// Shared by the per-person rules: is the day's amount above that person's own normal range?
+// Expects: day, startDay, and daily = (User, BillingCurrency, ServiceName, Day, Cost) for startDay..day.
+//   normal high = the user's 90th percentile day (so weekly jobs and up to ~3 earlier spikes a month don't distort it)
+//   limit       = the larger of sensitivity x normal high, and normal high + sensitivity x (normal high - median)
+// Users with under minHistoryDays of history have no normal yet: their limit is all users' 90th percentile day, or
+// sensitivity x their own highest day so far, whichever is larger. minIncrease only filters out pennies.
+let trend = materialize(daily
+    | make-series Costs = sum(Cost) default = 0.0 on Day from startDay to day + 1d step 1d by User, BillingCurrency);
+let history = materialize(trend   // one row per user and day, days without cost as 0, from the user's first day with cost
+    | mv-expand Day to typeof(datetime), Cost = Costs to typeof(real)
+    | where Day < day
+    | join kind=inner (daily | summarize FirstDay = min(Day) by User, BillingCurrency) on User, BillingCurrency
+    | where Day >= FirstDay
+    | project User, BillingCurrency, Day, Cost);
+let peers = history | summarize PeerHigh = percentile(Cost, 90) by BillingCurrency;
+let usual = history
+    | summarize Days = count(), Average = avg(Cost), Median = percentile(Cost, 50), High = percentile(Cost, 90), Highest = max(Cost)
+        by User, BillingCurrency;
+let spikes = daily
+    | where Day == day
+    | summarize Current = sum(Cost) by User, BillingCurrency
+    | join kind=leftouter usual on User, BillingCurrency
+    | join kind=leftouter peers on BillingCurrency
+    | extend Baseline = coalesce(Average, 0.0),
+        Limit = iff(coalesce(Days, 0) >= minHistoryDays,
+            max_of(sensitivity * High, High + sensitivity * (High - Median)),
+            max_of(coalesce(PeerHigh, 0.0), sensitivity * coalesce(Highest, 0.0)))
+    | where Current > Limit and Current - Baseline >= minIncrease
+    | project User, BillingCurrency, Current, Baseline, Days = coalesce(Days, 0);
+let drivers = daily
+    | join kind=inner spikes on User, BillingCurrency
+    | summarize Increase = sumif(Cost, Day == day) - sumif(Cost, Day < day) / max_of(take_any(Days), 1) by User, BillingCurrency, ServiceName
+    | where Increase > 0
+    | partition hint.strategy = native by User (top 3 by Increase desc)
+    | summarize Drivers = make_list(bag_pack('name', ServiceName, 'increase', round(Increase, 2))) by User, BillingCurrency;
+spikes
+| join kind=inner trend on User, BillingCurrency
+| join kind=leftouter drivers on User, BillingCurrency
+| order by Current - Baseline desc
+| project Subject = User, Day = day, Current = round(Current, 2), Baseline = round(Baseline, 2), Currency = BillingCurrency,
+    BaselineLabel = iff(Days > 0, strcat('Usual day (', Days, '-day average)'), 'Usual day'), Drivers,
+    TrendDays = array_slice(Day, -15, -1), TrendCosts = array_slice(Costs, -15, -1)
