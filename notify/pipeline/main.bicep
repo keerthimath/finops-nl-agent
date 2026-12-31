@@ -1,8 +1,10 @@
 // Runs the alert rules and the weekly digest from the FinOps hub's own Data Factory and posts them to a Teams channel.
 //
 //   python pipeline/build.py        // after changing rules/
-//   az deployment group create -g <hub resource group> -f pipeline/main.bicep -p dataFactoryName=<hub data factory>
-//   az keyvault secret set --vault-name <output keyVaultName> --name notifications-webhook --file <file with the URL>
+//   az deployment group create -g <hub resource group> -f pipeline/main.bicep -p dataFactoryName=<hub data factory> webhookUrl="$(pbpaste)"
+//
+// webhookUrl (copied from the Teams workflow; pbpaste reads the macOS clipboard) goes to Key Vault only. Leave it out to
+// keep the stored one. Never put it in a file in this repo: anyone who has it can post to the channel.
 //
 // Adds to the hub, changes nothing in it: one pipeline per rule, two triggers, and a Key Vault for the webhook URL.
 // The triggers are created STOPPED. Start them yourself, and stop them before redeploying (Azure can't update a running
@@ -24,6 +26,10 @@ param keyVaultName string = 'finopsmsg${uniqueString(resourceGroup().id, dataFac
 
 @description('Optional. Name of the secret that holds the webhook URL.')
 param secretName string = 'notifications-webhook'
+
+@description('Optional. The Teams workflow\'s webhook URL. Leave empty to keep the one already stored.')
+@secure()
+param webhookUrl string = ''
 
 @description('Optional. Dashboard to link to from every message.')
 param dashboardLink string = ''
@@ -54,6 +60,12 @@ resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
     enableRbacAuthorization: true
     enableSoftDelete: true
   }
+}
+
+resource webhook 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(webhookUrl)) {
+  parent: vault
+  name: secretName
+  properties: { value: webhookUrl }
 }
 
 // Key Vault Secrets User
