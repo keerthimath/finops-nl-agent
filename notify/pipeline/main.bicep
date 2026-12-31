@@ -74,6 +74,25 @@ var rules = loadJsonContent('rules.json')
 var schedules = ['daily', 'weekly']
 var link = replace(replace(dashboardLink, '\\', '%5C'), '\'', '%27')
 
+// A short Teams message without costs.
+func notice(title string, text string) string => string({
+  type: 'message'
+  attachments: [
+    {
+      contentType: 'application/vnd.microsoft.card.adaptive'
+      content: {
+        type: 'AdaptiveCard'
+        '$schema': 'http://adaptivecards.io/schemas/adaptive-card.json'
+        version: '1.5'
+        body: [
+          { type: 'TextBlock', wrap: true, weight: 'Bolder', color: 'Warning', text: title }
+          { type: 'TextBlock', wrap: true, text: text }
+        ]
+      }
+    }
+  ]
+})
+
 // one job = one rule for one channel
 var jobs = flatten(map(filter(channels, c => c.allSubscriptions || !empty(c.scopes)), c => map(
   filter(rules, r => c.allSubscriptions || !r.allSubscriptionsOnly),
@@ -82,6 +101,7 @@ var jobs = flatten(map(filter(channels, c => c.allSubscriptions || !empty(c.scop
     secret: '${secretName}${c.id == 'all' ? '' : '-${c.id}'}'
     title: '${r.title}${empty(c.name) ? '' : ': ${c.name}'}'
     schedule: r.schedule
+    reportToAll: c.id != 'all' && contains(map(channels, x => x.id), 'all') // who hears about a message that can't be delivered
     query: replace(replace(replace(c.allSubscriptions ? r.query : (any(r).?teamQuery ?? r.query),
       '__DASHBOARD_LINK__', link),
       '__CHANNEL__', empty(c.name) ? '' : ': ${replace(replace(c.name, '\\', ''), '"', '')}'),
@@ -129,7 +149,7 @@ resource pipelines 'Microsoft.DataFactory/factories/pipelines@2018-06-01' = [
       description: job.title
       concurrency: 1
       folder: { name: 'notifications' }
-      activities: [
+      activities: concat([
         {
           name: 'Run Query'
           description: 'One row per message, no rows when there is nothing to report.'
@@ -197,27 +217,45 @@ resource pipelines 'Microsoft.DataFactory/factories/pipelines@2018-06-01' = [
             method: 'POST'
             url: { type: 'Expression', value: '@activity(\'Get Webhook\').output.value' }
             headers: { 'Content-Type': 'application/json' }
-            body: string({
-              type: 'message'
-              attachments: [
-                {
-                  contentType: 'application/vnd.microsoft.card.adaptive'
-                  content: {
-                    type: 'AdaptiveCard'
-                    '$schema': 'http://adaptivecards.io/schemas/adaptive-card.json'
-                    version: '1.5'
-                    body: [
-                      { type: 'TextBlock', wrap: true, weight: 'Bolder', color: 'Warning', text: 'Could not check: ${job.title}' }
-                      { type: 'TextBlock', wrap: true, text: 'The cost query failed, so this check was skipped. Is the Data Explorer cluster running? Details: Data Factory, Monitor, ${job.pipeline}.' }
-                    ]
-                  }
-                }
-              ]
-            })
+            body: notice('Could not check: ${job.title}', 'The cost query failed, so this check was skipped. Is the Data Explorer cluster running? Details: Data Factory, Monitor, ${job.pipeline}.')
             turnOffAsync: true
           }
         }
-      ]
+      ], job.reportToAll ? [
+        {
+          name: 'Get All-Costs Webhook' // the team's webhook is missing or refused the message: tell the all-costs channel
+          type: 'WebActivity'
+          dependsOn: [
+            { activity: 'Run Query', dependencyConditions: ['Succeeded'] }
+            { activity: 'For Each Message', dependencyConditions: ['Failed', 'Skipped'] }
+          ]
+          policy: { timeout: '0.00:05:00', retry: 2, retryIntervalInSeconds: 30, secureOutput: true }
+          typeProperties: {
+            method: 'GET'
+            url: '${vault.properties.vaultUri}secrets/${secretName}?api-version=7.4'
+            authentication: { type: 'MSI', resource: 'https://${substring(environment().suffixes.keyvaultDns, 1)}' }
+          }
+        }
+        {
+          name: 'Post Delivery Notice'
+          type: 'WebActivity'
+          dependsOn: [{ activity: 'Get All-Costs Webhook', dependencyConditions: ['Succeeded'] }]
+          policy: { timeout: '0.00:02:00', retry: 2, retryIntervalInSeconds: 60, secureInput: true }
+          typeProperties: {
+            method: 'POST'
+            url: { type: 'Expression', value: '@activity(\'Get All-Costs Webhook\').output.value' }
+            headers: { 'Content-Type': 'application/json' }
+            body: notice('Could not deliver: ${job.title}', 'The team\'s channel did not get this message. Is its webhook URL stored, and does its Teams workflow still exist? Details: Data Factory, Monitor, ${job.pipeline}.')
+            turnOffAsync: true
+          }
+        }
+        {
+          name: 'Mark Run Failed' // the notice succeeded, the run didn't
+          type: 'Fail'
+          dependsOn: [{ activity: 'Post Delivery Notice', dependencyConditions: ['Succeeded'] }]
+          typeProperties: { message: 'The message was not delivered to the team\'s channel.', errorCode: 'NotDelivered' }
+        }
+      ] : [])
     }
   }
 ]
