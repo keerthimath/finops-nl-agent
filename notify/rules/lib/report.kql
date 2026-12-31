@@ -77,5 +77,5 @@ let reports = parts
 | project Currency,
     Name = strcat(replace_regex(ruleTitle, @'\s*[\\/:*?"<>|#%~&{}]+\s*', ' - '), ' ', format_datetime(reportDay, 'yyyy-MM-dd'), ' ', Currency, '.html'),
     Html = strcat('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>', esc(ruleTitle),
-        '</title><style>@page{size:A4;margin:14mm}tr{page-break-inside:avoid}@media screen and (max-width:600px){.p{display:none}.t{padding:6px!important}.f{font-size:12pt!important}.b{font-size:4pt!important}}</style></head><body style="margin:0 auto;padding:12px;max-width:820px;background:#ffffff;color:#191919;font-family:Segoe UI,Helvetica,Arial,sans-serif;font-size:10pt">',
+        '</title><style>@page{size:A4;margin:8mm}@media print{body{padding:0!important;max-width:none!important}}tr{page-break-inside:avoid}@media screen and (max-width:600px){.p{display:none}.t{padding:6px!important}.f{font-size:12pt!important}.b{font-size:4pt!important}}</style></head><body style="margin:0 auto;padding:12px;max-width:820px;background:#ffffff;color:#191919;font-family:Segoe UI,Helvetica,Arial,sans-serif;font-size:10pt">',
         strcat_array(Body, ''), '</body></html>');
