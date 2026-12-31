@@ -243,6 +243,7 @@ class MessageTests(unittest.TestCase):
         self.assertLessEqual(len(json.dumps(m).encode()), notify.TEAMS_MAX_BYTES)
         charts = [i for b in m["attachments"][0]["content"]["body"] for i in b.get("items", []) if i["type"].startswith("Chart")]
         self.assertTrue(charts and all("fallback" in c for c in charts))
+        self.assertEqual((charts[0]["displayMode"], len(charts[0]["data"]), charts[0]["data"][-1]["color"]), ("AbsoluteNoAxis", 8, "attention"))
 
     def test_digest_limits_and_gaps(self):
         day = "2026-12-29T00:00:00Z"

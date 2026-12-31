@@ -26,6 +26,7 @@ import digest
 RULES = Path(__file__).resolve().parent / "rules"
 COLUMNS = {"Subject", "Day", "Current", "Baseline", "Currency", "BaselineLabel", "Drivers", "TrendDays", "TrendCosts"}
 MAX_ITEMS = 5               # per message; the rest become "+N more"
+TEAMS_TREND_DAYS = 8        # up to the same weekday a week earlier; more bars make the card too long on a phone
 TEAMS_MAX_BYTES = 28_000    # Teams Workflows webhook limit
 ENV = {"discord": "DISCORD_WEBHOOK_URL", "teams": "TEAMS_WEBHOOK_URL"}
 
@@ -129,18 +130,22 @@ def teams(rule: dict, rows: list[dict], link: str | None = None, items: int = MA
                      + (f", showing the {items} largest" if len(rows) > items else "")}]
     for row in rows[:items]:
         d = describe(row)
+        trend = d["trend"][-TEAMS_TREND_DAYS:]
         facts = [{"title": d["current_label"], "value": d["current"]}, {"title": d["baseline_label"], "value": d["baseline"]},
                  {"title": "Change", "value": d["change"]}]
         if d["drivers"]:
             facts.append({"title": "What went up", "value": plain("; ".join(d["drivers"]))})
         body.append({"type": "Container", "separator": True, "spacing": "Medium", "items": [
-            {"type": "TextBlock", "weight": "Bolder", "color": "Attention", "wrap": True, "text": plain(d["subject"])},
+            # not a TextBlock: Teams would turn an email address into a link. No markdown here, so nothing to escape.
+            {"type": "RichTextBlock", "inlines": [{"type": "TextRun", "weight": "Bolder", "color": "Attention",
+                                                   "text": " ".join(d["subject"].split())[:200]}]},
             {"type": "FactSet", "facts": facts},
-            {"type": "Chart.VerticalBar", "title": f"Daily {'usage' if row['Currency'] == 'DBU' else 'cost'} ({row['Currency']})", "showBarValues": False,
-             "data": [{"x": x[5:], "y": y, "color": "categoricalBlue"} for x, y in d["trend"][:-1]]
-                     + [{"x": x[5:], "y": y, "color": "attention"} for x, y in d["trend"][-1:]],   # the unusual day
+            # sideways bars with the amount beside each: the phone app cuts off the numbers on a chart's scale
+            {"type": "Chart.HorizontalBar", "displayMode": "AbsoluteNoAxis", "title": f"Daily {'usage' if row['Currency'] == 'DBU' else 'cost'} ({row['Currency']})",
+             "data": [{"x": x[5:], "y": y, "color": "categoricalBlue"} for x, y in trend[:-1]]
+                     + [{"x": x[5:], "y": y, "color": "attention"} for x, y in trend[-1:]],   # the unusual day
              # clients that can't draw charts show this instead
-             "fallback": {"type": "TextBlock", "fontType": "Monospace", "text": sparkline([c for _, c in d["trend"]])}}]})
+             "fallback": {"type": "TextBlock", "fontType": "Monospace", "text": sparkline([c for _, c in trend])}}]})
     card = {"type": "AdaptiveCard", "$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "version": "1.5",
             "msteams": {"width": "Full"}, "body": body}
     if link:

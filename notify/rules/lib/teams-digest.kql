@@ -49,7 +49,7 @@ let elements = union
         | join kind=inner (days | summarize Top = max(Current) by Currency) on Currency
         | order by Date asc
         | summarize Bars = make_list(bag_pack('x', format_datetime(Date, 'MM-dd'), 'y', Current)), Sparks = make_list(spark(Current, Top)) by Currency
-        | project Currency, Seq = 3, Element = bag_pack('type', 'Chart.VerticalBar', 'title', strcat('Daily cost (', Currency, ')'), 'color', 'categoricalBlue',
+        | project Currency, Seq = 3, Element = bag_pack('type', 'Chart.HorizontalBar', 'displayMode', 'AbsoluteNoAxis', 'title', strcat('Daily cost (', Currency, ')'), 'color', 'categoricalBlue',
             'data', Bars, 'fallback', textBlock(strcat_array(Sparks, ''), dynamic({"fontType": "Monospace"})))),
     (ranked | distinct Currency, Seq, Section, Title, Color
         | project Currency, Seq, Element = textBlock(Title, iff(Section in ('up', 'down'), bag_merge(section, bag_pack('color', Color)), section))),
@@ -57,7 +57,7 @@ let elements = union
         | order by Seq asc, Last asc, Current desc, Name asc
         | summarize Bars = make_list(bag_pack('x', strcat(substring(Name, 0, 40), iff(isempty(Change), '', strcat(' (', Change, ')'))), 'y', Current)),
             Lines = make_list(trim_end(' ', strcat(substring(plain(Name), 0, 60), ': ', num(Current), ' ', Change))) by Currency, Seq, Title, Color
-        | project Currency, Seq = Seq + 1, Element = bag_pack('type', 'Chart.HorizontalBar', 'title', strcat(Title, ' (', Currency, ')'), 'color', Color,
+        | project Currency, Seq = Seq + 1, Element = bag_pack('type', 'Chart.HorizontalBar', 'displayMode', 'AbsoluteNoAxis', 'title', strcat(Title, ' (', Currency, ')'), 'color', Color,
             'data', Bars, 'fallback', textBlock(strcat_array(Lines, '\n\n'), dynamic({"fontType": "Monospace"})))),
     (ranked | where Section in ('up', 'down')
         | summarize Rows = make_list(tableRow(Name, num(Previous), num(Current), change(Current, Previous), dynamic({}), bag_merge(bold, bag_pack('color', Color))))

@@ -114,8 +114,8 @@ def teams(rule: dict, digests: list[dict], money, plain, sparkline, link: str | 
     def text(t, **kw):
         return {"type": "TextBlock", "wrap": True, "text": t, **kw}
 
-    def chart(kind, title, data, fallback, color):
-        return {"type": kind, "title": title, "color": color, "data": [{"x": x, "y": y} for x, y in data],
+    def chart(title, data, fallback, color):   # no scale: the phone app cuts off its numbers
+        return {"type": "Chart.HorizontalBar", "displayMode": "AbsoluteNoAxis", "title": title, "color": color, "data": [{"x": x, "y": y} for x, y in data],
                 "fallback": text(fallback, fontType="Monospace")}
 
     def table(rows, widths, right, color=None):   # right = first right-aligned column; color = for the last column
@@ -132,13 +132,13 @@ def teams(rule: dict, digests: list[dict], money, plain, sparkline, link: str | 
                     text(rule["title"], size="Large", weight="Bolder"), text(d["period"], spacing="None")]},
                 text(headline(d, money), weight="Bolder", size="Medium", color=TEAMS_COLOR[tone(d)])]
         if d["days"]:
-            body.append(chart("Chart.VerticalBar", f"Daily cost ({d['currency']})", [(x[5:], y) for x, y in d["daily"]],
+            body.append(chart(f"Daily cost ({d['currency']})", [(x[5:], y) for x, y in d["daily"]],
                               sparkline([v for _, v in d["daily"]]), "categoricalBlue"))
             for (s, name), color in zip(BREAKDOWNS, ("categoricalTeal", "categoricalPurple", "categoricalMarigold")):
                 if d[s]:
                     items = breakdown(d, s)
                     body += [text(name, weight="Bolder", separator=True),
-                             chart("Chart.HorizontalBar", f"{name} ({d['currency']})", [(f"{n[:40]} ({c})" if c else n[:40], v) for n, v, c in items],
+                             chart(f"{name} ({d['currency']})", [(f"{n[:40]} ({c})" if c else n[:40], v) for n, v, c in items],
                                    "\n\n".join(f"{plain(n)[:60]}: {v:,.2f} {c}".rstrip() for n, v, c in items), color)]
             for s, name in (("up", "Biggest increases"), ("down", "Biggest decreases")):
                 if d[s]:

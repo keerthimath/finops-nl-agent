@@ -1,6 +1,7 @@
 // Alert rows -> one Teams message, or no row when there is nothing to report. Follows: <rule>(lagDays)
 | order by Current - Baseline desc, Subject asc
 | serialize N = row_number()
+| extend TrendDays = array_slice(TrendDays, -8, -1), TrendCosts = array_slice(TrendCosts, -8, -1)
 | extend Top = todouble(series_stats_dynamic(TrendCosts)['max']), LastDay = array_length(TrendDays) - 1,
     DriverList = iff(coalesce(array_length(Drivers), 0) > 0, Drivers, dynamic([{}]))
 | mv-apply with_itemindex = I D = TrendDays to typeof(datetime), C = TrendCosts to typeof(real) on (
@@ -19,9 +20,10 @@
         bag_pack('title', 'Change', 'value', iff(Baseline >= 0.01, strcat(replace_string(replace_regex(num(round(Current / Baseline, 1)), '0$', ''), ',', ''), 'x'), 'new'))),
     iff(isempty(DriverText), dynamic([]), pack_array(bag_pack('title', 'What went up', 'value', plain(DriverText)))))
 | extend Item = bag_pack('type', 'Container', 'separator', true, 'spacing', 'Medium', 'items', pack_array(
-    textBlock(plain(iff(isempty(Subject), '(unnamed)', Subject)), dynamic({"weight": "Bolder", "color": "Attention"})),
+    bag_pack('type', 'RichTextBlock', 'inlines', pack_array(bag_pack('type', 'TextRun', 'weight', 'Bolder', 'color', 'Attention',
+        'text', substring(trim(@'\s+', replace_regex(iff(isempty(Subject), '(unnamed)', Subject), @'\s+', ' ')), 0, 200)))),
     bag_pack('type', 'FactSet', 'facts', Facts),
-    bag_pack('type', 'Chart.VerticalBar', 'title', strcat('Daily ', iff(Currency == 'DBU', 'usage', 'cost'), ' (', Currency, ')'), 'showBarValues', false,
+    bag_pack('type', 'Chart.HorizontalBar', 'displayMode', 'AbsoluteNoAxis', 'title', strcat('Daily ', iff(Currency == 'DBU', 'usage', 'cost'), ' (', Currency, ')'),
         'data', Bars, 'fallback', bag_pack('type', 'TextBlock', 'fontType', 'Monospace', 'text', strcat_array(Sparks, '')))))
 | order by N asc
 | summarize Count = count(), Day = take_any(Day), Items = make_list_if(Item, N <= 5)
