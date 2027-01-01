@@ -3,6 +3,7 @@
 
     python pipeline/build.py          # run after changing anything in rules/, then redeploy pipeline/main.bicep
     python pipeline/build.py channels ../scripts/teams.yaml [team ...]     # one channel per RLS team (notifications.local.json)
+    python pipeline/build.py destination <channel id> <channel link> <files link>     # where the shared Teams workflow delivers to
 
 Each query returns one row, the Teams message for one channel (column Message = the JSON to post), or no row when there is
 nothing to say. Which channel it is for comes from CHANNEL, filled in by the pipeline: see rules/lib/channel.kql.
@@ -10,6 +11,7 @@ nothing to say. Which channel it is for comes from CHANNEL, filled in by the pip
 import json
 import sys
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -90,7 +92,7 @@ def build() -> str:
 def channels(config: str, names: list[str], current: dict | None = None) -> dict:
     """config/notifications.json: the all-costs channel plus one per team in the RLS config (scripts/teams.yaml).
 
-    Keeps the webhook URLs, the saveReport settings and the all channel of the current file.
+    Keeps the webhook URLs, destinations and saveReport settings of the current file.
     """
     import yaml
     sys.path.insert(0, str(HERE.parents[1] / "scripts"))
@@ -109,8 +111,29 @@ def channels(config: str, names: list[str], current: dict | None = None) -> dict
     before = {c["id"]: c for c in (current or {}).get("channels", [])}
     for c in found:
         c["saveReport"] = before.get(c["id"], {}).get("saveReport", False)
+        if before.get(c["id"], {}).get("destination"):
+            c["destination"] = before[c["id"]]["destination"]
     urls = (current or {}).get("webhooks", {})
     return {"channels": found, "webhooks": {c["id"]: urls.get(c["id"], "") for c in found}}
+
+
+def destination(channel_link: str, files_link: str) -> dict:
+    """Where the shared Teams workflow delivers to, from two links people can copy: the channel's (Copy link) and its Files tab's
+    (Open in SharePoint, then the address in the browser)."""
+    link, files = urlsplit(channel_link.strip()), urlsplit(files_link.strip())
+    parts = link.path.split("/")
+    team = parse_qs(link.query).get("groupId", [""])[0]
+    if parts[1:3] != ["l", "channel"] or len(parts) < 4 or not unquote(parts[3]).startswith("19:") or not team:
+        raise SystemExit("the first link isn't a channel link: in Teams, ... next to the channel, Copy link")
+    path = unquote(files.path)
+    if not (files.hostname or "").endswith(".sharepoint.com") or "/Forms/" not in path or path.split("/")[1] not in ("sites", "teams"):
+        raise SystemExit("the second link isn't the address of the channel's files: Files tab, ..., Open in SharePoint, then copy the browser's address")
+    site = "/".join(path.split("/")[:3])
+    query = parse_qs(files.query)
+    folder = (query.get("id") or query.get("RootFolder") or [path.split("/Forms/")[0]])[0].rstrip("/")
+    if not folder.startswith(site + "/"):
+        raise SystemExit("the folder in the second link isn't in its site")
+    return {"teamId": team, "channelId": unquote(parts[3]), "site": f"https://{files.hostname}{site}", "folder": folder[len(site):]}
 
 
 if __name__ == "__main__":
@@ -120,7 +143,16 @@ if __name__ == "__main__":
         file.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
         for c in result["channels"]:
             print(c["id"], "-", "all costs" if c["allCosts"] else f"{len(c['scopes'])} by {c['scopeColumn']}",
-                  "" if result["webhooks"][c["id"]] else "(no webhook URL yet)")
+                  "-> shared workflow" if c.get("destination") else "" if result["webhooks"][c["id"]] else "(no webhook URL or destination yet)")
+    elif sys.argv[1:2] == ["destination"] and len(sys.argv) == 5:
+        file = HERE / "notifications.local.json"
+        result = json.loads(file.read_text(encoding="utf-8"))
+        found = [c for c in result["channels"] if c["id"] == sys.argv[2] and c["id"] != "all"]
+        if not found:
+            raise SystemExit(f"no team channel {sys.argv[2]} in {file.name}")
+        found[0]["destination"] = destination(*sys.argv[3:])
+        file.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(found[0]["destination"], indent=2) + "\nCheck the folder: it must be the one the channel's Files tab shows.")
     elif len(sys.argv) == 1:
         (HERE / "queries.json").write_text(build(), encoding="utf-8")
     else:

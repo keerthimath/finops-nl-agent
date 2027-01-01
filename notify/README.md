@@ -34,7 +34,8 @@ must be running at the scheduled time.
 - **Costs without a subscription (or resource group)** go to the all-subscriptions channel only. So does the Databricks rule (its data has none).
 - **Webhook URLs are secrets.** Anyone who has one can post to the channel (not read it). By default they're in a file in the hub's
   storage account, so anyone who can read that account can read them, including people given Storage Blob Data Reader for
-  storage-based Power BI reports. If that's too open, use a Key Vault you already have (below). The Teams workflow belongs to the
+  storage-based Power BI reports. If that's too open, use a Key Vault you already have (below). The URL of a shared workflow can
+  reach every channel its owner can, so have a service account own it that's only in those teams. The Teams workflow belongs to the
   person who created it: use a shared owner, so it doesn't stop when they leave.
 - **Teams accepts a message before posting it.** If a webhook is missing or refuses the message, the all-costs channel gets a
   "Could not deliver" notice (without costs) and the run fails. If the workflow accepts it and then fails, only the workflow's
@@ -60,7 +61,11 @@ that the digest's totals by day, service and resource group equal that definitio
 1. `python pipeline/build.py` after changing `rules/`.
 2. `python pipeline/build.py channels ../scripts/teams.yaml` writes `pipeline/notifications.local.json` (real ids, git-ignored).
    Check the printed list: a channel per team, plus `all`.
-3. For each channel, create a Teams workflow ("Post to a channel when a webhook request is received") and copy its URL.
+3. Set up Teams, one of two ways:
+   - **One workflow for every team** (`teams-workflow.md`): set up once. A new team is then only an entry in the file, with a
+     `destination` instead of a webhook URL.
+   - **One workflow per channel:** create each from the template "Post to a channel when a webhook request is received" and copy its
+     URL. No shared URL or account, but work for every new team.
 4. Put each URL in that file, under `webhooks`:
 
    ```json
@@ -105,14 +110,14 @@ that the digest's totals by day, service and resource group equal that definitio
 ## Add, change or remove a team
 
 No deployment needed. Download `config/notifications.json` to `pipeline/notifications.local.json`, change `scripts/teams.yaml`, run step 2
-again (it keeps the URLs and `saveReport` settings), add the new URL, upload the file and delete your copy. For a small change,
+again (it keeps the URLs, destinations and `saveReport` settings), add the new URL or destination, upload the file and delete your copy. For a small change,
 edit the file in the Azure portal. Don't put URLs in `teams.yaml`: it isn't kept secret.
 
 ## Keep the webhook URLs in a Key Vault instead (optional)
 
 Use one you already have; this doesn't create one. Leave `webhooks` out of the channel file, and:
 
-- Store each URL as a secret: `notifications-webhook` for `all`, `notifications-webhook-<channel id>` for a team.
+- Store each URL as a secret: `notifications-webhook` for `all`, `notifications-webhook-<channel id>` for a team without a `destination`.
 - Give the hub's Data Factory identity **Key Vault Secrets User** on those secrets (or Get on secrets, with access policies).
 - Add `-p keyVaultUri=https://<vault>.vault.azure.net/` to every deployment. Without it, the URLs are read from storage.
 
@@ -120,8 +125,8 @@ The vault must accept connections from Data Factory's public integration runtime
 
 ## Save the weekly report as a file (optional)
 
-The digest can carry a longer report, which the same Teams workflow saves to the channel's Files. Change the workflow first
-(`save-report-to-files.md`), then set `saveReport` to `true` for that channel in `config/notifications.json`. Without it, messages
+The digest can carry a longer report, which the Teams workflow saves to the channel's Files. Add the steps to the workflow first
+(step 3 in `teams-workflow.md`), then set `saveReport` to `true` for that channel in `config/notifications.json`. Without it, messages
 don't change. The file holds the same costs as the card, with up to 15 rows per section: whoever can open the channel's Files can read it.
 
 ## After a hub upgrade
