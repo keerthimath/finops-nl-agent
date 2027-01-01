@@ -1,2 +1,2 @@
-# real subscription ids
-channels.local.json
+# real subscription ids and webhook URLs
+*.local.json
