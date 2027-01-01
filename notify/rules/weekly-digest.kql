@@ -1,0 +1,35 @@
+// The last 7 complete UTC days against the 7 before (EffectiveCost). Run it on a Tuesday for a Monday-Sunday week.
+// One row per item: Section = total | day | service | resourceGroup | user | up | down. Current = this week, Previous =
+// the week before; for "day" rows, Name is the date and Previous is the same weekday a week earlier.
+// Parameters (from weekly-digest.json): topItems, minChange (smallest increase or decrease listed), lagDays
+let ownerTags = dynamic(['creator', 'createdby', 'created-by', 'owner']);   // same order as user-spike.kql
+let day = startofday(ago(lagDays * 1d));
+let costs = materialize(
+    hubCosts()
+    | where ChargePeriodStart >= day - 13d and ChargePeriodStart < day + 1d
+    | extend TagBag = todynamic(tolower(tostring(Tags)))
+    | mv-apply OwnerTag = ownerTags to typeof(string) on (
+        summarize Owners = make_list_if(tostring(TagBag[OwnerTag]), isnotempty(tostring(TagBag[OwnerTag]))))
+    | summarize Cost = sum(EffectiveCost) by Day = startofday(ChargePeriodStart), Currency = BillingCurrency,
+        service = coalesce(ServiceName, '(no service)'), resourceGroup = coalesce(tolower(x_ResourceGroupName), '(no resource group)'),
+        resource = coalesce(ResourceName, '(no resource)'), user = tostring(Owners[0]));
+let weeks = costs
+    | mv-expand Item = pack_array(pack_array('total', 'Total'), pack_array('service', service),
+        pack_array('resourceGroup', resourceGroup), pack_array('user', user),
+        pack_array('resource', iff(resourceGroup startswith '(', resource, strcat(resource, ' (', resourceGroup, ')'))))
+    | extend Section = tostring(Item[0]), Name = tostring(Item[1])
+    | where isnotempty(Name)
+    | summarize Current = sumif(Cost, Day > day - 7d), Previous = sumif(Cost, Day <= day - 7d) by Section, Name, Currency
+    | extend Key = strcat(Section, '|', Currency);
+union
+    (weeks | where Section != 'resource' and (Current > 0 or Section == 'total')
+        | partition hint.strategy = native by Key (top topItems by Current desc)),
+    (weeks | where Section == 'resource' and Current - Previous >= minChange | extend Section = 'up'
+        | partition hint.strategy = native by Key (top topItems by Current - Previous desc)),
+    (weeks | where Section == 'resource' and Previous - Current >= minChange | extend Section = 'down'
+        | partition hint.strategy = native by Key (top topItems by Previous - Current desc)),
+    (costs | summarize Current = sumif(Cost, Day > day - 7d), Previous = sumif(Cost, Day <= day - 7d)
+        by Date = iff(Day > day - 7d, Day, Day + 7d), Currency
+        | extend Section = 'day', Name = format_datetime(Date, 'yyyy-MM-dd'))
+| project Section, Name, Current = round(Current, 2), Previous = round(Previous, 2), Currency, Day = day
+| order by Section asc, iff(Section in ('up', 'down'), abs(Current - Previous), Current) desc, Name asc

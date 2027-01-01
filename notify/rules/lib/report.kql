@@ -1,0 +1,81 @@
+// Digest rows + the week's alerts -> the weekly report as one HTML page per currency. reports: columns Currency, Name (file name), Html.
+// Expects: ruleTitle, lag, reportItems = digest rows, weekAlerts = the daily rules' rows for the 7 days.
+// Plain tables, inline styles and no scripts, SVG or web fonts, so it opens anywhere and converts to PDF.
+// Every name comes from tags or resources, so it goes through esc().
+let reportDay = startofday(ago(lag * 1d));
+let esc = (s:string) { replace_string(replace_string(replace_string(replace_string(substring(s, 0, 200), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '"', '&quot;') };
+let td = (html:string, style:string) { strcat('<td style="padding:5px 8px;border-bottom:1px solid #e7e7e7;', style, '">', html, '</td>') };
+let right = 'text-align:right;white-space:nowrap;';
+let th = (html:string, style:string) { strcat('<th style="padding:5px 8px;border-bottom:1px solid #c2c2c2;color:#666666;font-weight:normal;font-size:9pt;text-align:left;', style, '">', html, '</th>') };
+let was = (html:string) { replace_regex(td(html, 'text-align:right;white-space:nowrap;color:#666666;'), '^<td', '<td class="p"') };
+let thWas = (html:string) { replace_regex(th(html, right), '^<th', '<th class="p"') };
+let heading = (t:string) { strcat('<h2 style="font-family:Segoe UI,Helvetica,Arial,sans-serif;font-size:13pt;margin:22px 0 6px 0;color:#191919;page-break-after:avoid">', t, '</h2>') };
+let grid = (head:string, rows:string) { strcat('<table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:10pt"><thead><tr>', head, '</tr></thead><tbody>', rows, '</tbody></table>') };
+let bar = (v:real, top:real) {   // block characters, 1/8 of a block precise: PDF converters mangle CSS and nested-table bars
+    let eighths = iff(top > 0 and v > 0, max_of(1, min_of(160, toint(round(160 * v / top)))), 0);
+    strcat('<span class="b" style="color:#257de0;white-space:nowrap;font-family:Consolas,Menlo,DejaVu Sans Mono,monospace;font-size:9pt;letter-spacing:0">',
+        substring('████████████████████', 0, eighths / 8), iff(eighths % 8 > 0, substring('▏▎▍▌▋▊▉', eighths % 8 - 1, 1), ''), '</span>') };
+let arrow = (cur:real, prev:real) {   // direction by shape and sign first, colour second
+    strcat(case(change(cur, prev) == 'no change', '', cur > prev, '<span style="color:#dc3c3d">&#9650;</span> ', '<span style="color:#006c10">&#9660;</span> '), change(cur, prev)) };
+let tile = (caption:string, figure:string, below:string) {
+    strcat('<td class="t" width="25%" style="padding:10px 12px;border:1px solid #e7e7e7;vertical-align:top"><div style="font-size:9pt;color:#666666">', caption,
+        '</div><div class="f" style="font-size:17pt;font-weight:bold;color:#191919;white-space:nowrap">', figure, '</div><div style="font-size:9pt;color:#666666">', below, '</div></td>') };
+let reportSections = datatable(Section:string, Seq:long, Title:string, What:string) [
+    'service', 20, 'Cost by service', 'Service', 'resourceGroup', 30, 'Cost by resource group', 'Resource group', 'user', 40, 'Cost by user (owner tag)', 'User',
+    'up', 50, 'Biggest increases', 'Resource', 'down', 60, 'Biggest decreases', 'Resource'];
+let reportDays = materialize(reportItems | where Section == 'day' | project Currency, Name, Current, Previous);
+let reportTotals = materialize(reportItems | where Section == 'total' | project Currency, Cur = Current, Prev = Previous, Key = 1
+    | join kind=inner (reportDays | where Current != 0 | summarize Days = count() by Currency) on Currency | project-away Currency1);
+let reportAlerts = materialize(weekAlerts | extend Key = 1 | join kind=inner reportTotals on Key
+    | where Currency == Currency1 or Currency == 'DBU'
+    | project Card = Currency1, Day, RuleNo, Subject, Current, Baseline, Unit = iff(Currency == Currency1, '', strcat(' ', Currency)));
+let listed = reportItems | lookup kind=inner reportSections on Section;
+let withRest = union (listed | extend Last = 0),
+    (listed | where Section in ('service', 'resourceGroup', 'user') | summarize SumCur = sum(Current), SumPrev = sum(Previous) by Currency, Section, Seq, Title, What
+        | join kind=inner reportTotals on Currency
+        | project Currency, Section, Seq, Title, What, Name = iff(Section == 'user', 'Other or untagged', 'Everything else'),
+            Current = round(Cur - SumCur, 2), Previous = round(Prev - SumPrev, 2), Last = 1
+        | where Current >= 0.01);
+let parts = union
+    (reportTotals | join kind=leftouter (reportAlerts | summarize Alerts = count() by Card) on $left.Currency == $right.Card
+        | project Currency, Seq = 1, Part = strcat(
+            '<h1 style="font-size:20pt;margin:0;color:#191919">', esc(ruleTitle), '</h1><p style="margin:2px 0 14px 0;color:#666666">',
+            format_datetime(reportDay - 6d, 'yyyy-MM-dd'), ' to ', format_datetime(reportDay, 'yyyy-MM-dd'), ' (UTC), amounts in ', Currency, '</p>',
+            iff(Days < 7, strcat('<p style="margin:0 0 14px 0;padding:8px 12px;border:1px solid #f18a59"><b>Incomplete:</b> only ', Days, ' of 7 days have cost data.</p>'), ''),
+            '<table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse"><tr>',
+            tile('This week', num(Cur), Currency), tile('Week before', num(Prev), Currency), tile('Change', arrow(Cur, Prev), strcat(iff(Cur >= Prev, '+', ''), num(Cur - Prev), ' ', Currency)),
+            tile('Alerts', tostring(coalesce(Alerts, 0)), 'listed below'), '</tr></table>')),
+    (reportTotals | extend Date = range(reportDay - 6d, reportDay, 1d) | mv-expand Date to typeof(datetime) | extend Name = format_datetime(Date, 'yyyy-MM-dd')
+        | join kind=leftouter reportDays on Currency, Name | extend Current = coalesce(Current, 0.0), Previous = coalesce(Previous, 0.0)
+        | join kind=inner (reportDays | summarize Top = max(Current) by Currency) on Currency
+        | order by Date asc
+        | extend Weekday = tostring(dynamic(['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'])[toint(dayofweek(Date) / 1d)])
+        | summarize Rows = make_list(strcat('<tr>', td(strcat(Weekday, ' ', format_datetime(Date, 'MM-dd')), 'white-space:nowrap;'), td(bar(Current, Top), ''),
+            td(num(Current), right), was(num(Previous)), td(arrow(Current, Previous), right), '</tr>')) by Currency
+        | project Currency, Seq = 10, Part = strcat(heading('Daily cost'), grid(strcat(th('Day', 'width:12%;'), th('', 'width:40%;'), th('This week', right), thWas('Same day, week before'), th('Change', right)), strcat_array(Rows, '')))),
+    (withRest | where Section in ('service', 'resourceGroup', 'user')
+        | join kind=inner (withRest | summarize Top = max(Current) by Currency, Section) on Currency, Section
+        | order by Seq asc, Last asc, Current desc, Name asc
+        | summarize Rows = make_list(strcat('<tr>', td(esc(Name), 'word-break:break-word;'), td(bar(Current, Top), ''),
+            td(num(Current), right), was(num(Previous)), td(arrow(Current, Previous), right), '</tr>')) by Currency, Seq, Title, What
+        | project Currency, Seq, Part = strcat(heading(Title), grid(strcat(th(What, 'width:34%;'), th('', 'width:28%;'), th('This week', right), thWas('Week before'), th('Change', right)), strcat_array(Rows, '')))),
+    (withRest | where Section in ('up', 'down')
+        | order by Seq asc, abs(Current - Previous) desc, Name asc
+        | summarize Rows = make_list(strcat('<tr>', td(esc(Name), 'word-break:break-word;'), was(num(Previous)), td(num(Current), right),
+            td(strcat(iff(Current > Previous, '+', ''), num(Current - Previous)), right), td(arrow(Current, Previous), right), '</tr>')) by Currency, Seq, Title, What
+        | project Currency, Seq, Part = strcat(heading(Title), grid(strcat(th(What, 'width:48%;'), thWas('Week before'), th('This week', right), th('Difference', right), th('Change', right)), strcat_array(Rows, '')))),
+    (reportAlerts
+        | order by Day desc, RuleNo asc, Current - Baseline desc, Subject asc
+        | summarize Rows = make_list(strcat('<tr>', td(format_datetime(Day, 'MM-dd'), 'white-space:nowrap;'), td(esc(iff(isempty(Subject), '(unnamed)', Subject)), 'word-break:break-word;'),
+            td(strcat(num(Current), Unit), right), td(iff(Baseline >= 0.01, strcat(num(Baseline), Unit), 'new'), strcat(right, 'color:#666666;')), '</tr>')) by Currency = Card
+        | project Currency, Seq = 70, Part = strcat(heading('Alerts this week'), grid(strcat(th('Day', 'width:12%;'), th('Who or what', 'width:52%;'), th('Cost that day', right), th('Usual', right)), strcat_array(Rows, '')))),
+    (reportTotals | join kind=leftanti reportAlerts on $left.Currency == $right.Card | project Currency, Seq = 70, Part = strcat(heading('Alerts this week'), '<p style="margin:0">None.</p>')),
+    (reportTotals | project Currency, Seq = 90, Part = '<p style="margin:24px 0 0 0;font-size:9pt;color:#666666">Effective cost from the FinOps hub. Bars are drawn to scale within each table. Costs can still change for a few days after the week ends.</p>');
+let reports = parts
+| order by Currency asc, Seq asc
+| summarize Body = make_list(Part) by Currency
+| project Currency,
+    Name = strcat(replace_regex(ruleTitle, @'\s*[\\/:*?"<>|#%~&{}]+\s*', ' - '), ' ', format_datetime(reportDay, 'yyyy-MM-dd'), ' ', Currency, '.html'),
+    Html = strcat('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>', esc(ruleTitle),
+        '</title><style>@page{size:A4;margin:8mm}@media print{body{padding:0!important;max-width:none!important}}tr{page-break-inside:avoid}@media screen and (max-width:600px){.p{display:none}.t{padding:6px!important}.f{font-size:12pt!important}.b{font-size:4pt!important}}</style></head><body style="margin:0 auto;padding:12px;max-width:820px;background:#ffffff;color:#191919;font-family:Segoe UI,Helvetica,Arial,sans-serif;font-size:10pt">',
+        strcat_array(Body, ''), '</body></html>');

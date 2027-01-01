@@ -1,0 +1,19 @@
+// A user's cost on the last complete UTC day is above THEIR OWN normal range, learned from the historyDays before it.
+// There is no fixed budget: $10 -> $50 fires for a steady $10 user, but not for one who often swings between the two.
+// How "normal" is worked out: lib/spike.kql.
+// "User" = the first of ownerTags the resource has (any letter case). Resources with none of them are judged by resource
+// group instead, so the rule works on a hub without owner tags; to turn that off, make the fallback ''.
+// Parameters (from user-spike.json): sensitivity (higher = fewer alerts), historyDays, minHistoryDays, minIncrease, lagDays
+let ownerTags = dynamic(['creator', 'createdby', 'created-by', 'owner']);   // lower case, most trusted first
+let day = startofday(ago(lagDays * 1d));
+let startDay = day - historyDays * 1d;
+let daily = materialize(
+    hubCosts()
+    | where ChargePeriodStart >= startDay and ChargePeriodStart < day + 1d
+    | extend TagBag = todynamic(tolower(tostring(Tags)))
+    | mv-apply OwnerTag = ownerTags to typeof(string) on (
+        summarize Owners = make_list_if(tostring(TagBag[OwnerTag]), isnotempty(tostring(TagBag[OwnerTag]))))
+    | extend User = coalesce(tostring(Owners[0]),
+        iff(isempty(x_ResourceGroupName), '', strcat('Resource group ', tolower(x_ResourceGroupName))))
+    | where isnotempty(User)
+    | summarize Cost = sum(EffectiveCost) by User, BillingCurrency, ServiceName, Day = startofday(ChargePeriodStart));

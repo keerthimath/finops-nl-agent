@@ -1,0 +1,9 @@
+{
+  "id": "cost-anomaly",
+  "title": "Unusual subscription cost",
+  "severity": "warning",
+  "schedule": "daily",
+  "channel": "finops",
+  "enabled": true,
+  "parameters": { "minIncrease": 10.0, "minIncreasePct": 20.0, "sensitivity": 2.5, "historyDays": 60, "lagDays": 2 }
+}

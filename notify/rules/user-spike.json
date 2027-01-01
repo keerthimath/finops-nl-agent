@@ -1,0 +1,10 @@
+{
+  "id": "user-spike",
+  "title": "Unusual cost by user or resource group",
+  "severity": "warning",
+  "schedule": "daily",
+  "channel": "finops",
+  "enabled": true,
+  "queryFiles": ["user-spike.kql", "lib/spike.kql"],
+  "parameters": { "sensitivity": 1.5, "historyDays": 30, "minHistoryDays": 7, "minIncrease": 5.0, "lagDays": 2 }
+}

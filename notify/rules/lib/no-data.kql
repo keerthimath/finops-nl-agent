@@ -1,0 +1,14 @@
+// One "could not check" message when the hub returns no costs at all for the day, so missing data doesn't look like "no alerts".
+// Causes: exports or ingestion are late, or row-level security is on and Data Factory isn't in its allow-all list.
+// Looks at the whole hub on purpose (a small team can have a day without costs); it only tests for rows and shows none.
+let noData = (lagDays:long) {
+    let day = startofday(ago(lagDays * 1d));
+    Costs_v1_2()
+    | where ChargePeriodStart >= day and ChargePeriodStart < day + 1d
+    | take 1
+    | summarize Rows = count()
+    | where Rows == 0
+    | project Message = teamsMessage(pack_array(
+        textBlock(strcat('Could not check: ', ruleTitle), dynamic({"weight": "Bolder", "color": "Warning"})),
+        textBlock(strcat('The hub returned no costs for ', format_datetime(day, 'yyyy-MM-dd'),
+            ' (UTC). Check that cost exports and ingestion are running and, if row-level security is on, that Data Factory is in its allow-all list.'), dynamic({})))) };

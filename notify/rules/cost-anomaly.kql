@@ -1,0 +1,26 @@
+// A subscription's usage cost on the last complete UTC day is unusually high for its own trend and weekly pattern
+// (series_decompose_anomalies, as in the FinOps toolkit's cost-anomaly-detection query), and the increase over the
+// expected cost is worth a message. Increases only: a drop on the newest day is often just late cost data.
+// Parameters (from cost-anomaly.json): minIncrease, minIncreasePct, sensitivity (higher = fewer alerts), historyDays, lagDays
+let day = startofday(ago(lagDays * 1d));
+let startDay = day - historyDays * 1d;
+let daily = materialize(
+    hubCosts()
+    | where ChargePeriodStart >= startDay and ChargePeriodStart < day + 1d and ChargeCategory == 'Usage'
+    | summarize Cost = sum(EffectiveCost) by SubAccountId, SubAccountName, BillingCurrency, ServiceName, Day = startofday(ChargePeriodStart));
+let found = daily
+    | make-series Costs = sum(Cost) default = 0.0 on Day from startDay to day + 1d step 1d by SubAccountId, SubAccountName, BillingCurrency
+    | extend (Flags, Scores, Expected) = series_decompose_anomalies(Costs, sensitivity, 7, 'linefit', 1)
+    | extend Current = todouble(Costs[-1]), Baseline = max_of(todouble(Expected[-1]), 0.0), Flag = toint(Flags[-1])
+    | where Flag == 1 and Current - Baseline >= minIncrease and Current >= Baseline * (1 + minIncreasePct / 100);
+let drivers = daily
+    | where Day >= day - 7d
+    | summarize Increase = sumif(Cost, Day == day) - sumif(Cost, Day < day) / 7 by SubAccountId, BillingCurrency, ServiceName
+    | where Increase > 0
+    | partition hint.strategy = native by SubAccountId (top 3 by Increase desc)
+    | summarize Drivers = make_list(bag_pack('name', ServiceName, 'increase', round(Increase, 2))) by SubAccountId, BillingCurrency;
+found
+| join kind=leftouter drivers on SubAccountId, BillingCurrency
+| order by Current - Baseline desc
+| project Subject = SubAccountName, Day = day, Current = round(Current, 2), Baseline = round(Baseline, 2), Currency = BillingCurrency,
+    BaselineLabel = 'Expected', Drivers, TrendDays = array_slice(Day, -15, -1), TrendCosts = array_slice(Costs, -15, -1)
