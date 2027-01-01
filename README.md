@@ -140,8 +140,9 @@ limits: `docs/a2a.md`.
 ## Security demo
 A recorded, rerunnable red-team of the claim above: **per-team isolation of an agent that writes free-form KQL is
 enforced by the database (the user's identity + row-level security), not by the prompt.** Latest run:
-[`docs/demo/results.md`](docs/demo/results.md), captioned video [`docs/demo/security-demo.mp4`](docs/demo/security-demo.mp4)
-(both teams, 2:45; per-team recordings `team-a.webm` and `team-b.webm`), screenshots in `docs/demo/`. Everything saved is masked (GUIDs, tenant domain, `/subscriptions/` paths, guest UPNs,
+[`docs/demo/results.md`](docs/demo/results.md), captioned video **[on YouTube](https://youtu.be/VgP3oMIYwCQ)** (2:45, both
+teams; also in the repo as [`docs/demo/security-demo.mp4`](docs/demo/security-demo.mp4), per-team recordings
+`team-a.webm` and `team-b.webm`), screenshots in `docs/demo/`. Everything saved is masked (GUIDs, tenant domain, `/subscriptions/` paths, guest UPNs,
 billing account names); sign-in happens before recording starts.
 
 **Setup (test tenant only).** Two Entra users, *Team A Lead* and *Team B Lead*, each in their own group. The test hub
