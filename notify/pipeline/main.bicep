@@ -1,20 +1,23 @@
-// Runs the alert rules and the weekly digest from the FinOps hub's own Data Factory and posts them to a Teams channel.
+// One Data Factory pipeline that posts cost alerts (daily) and a cost digest (weekly) from a FinOps hub to Teams channels.
 //
 //   python pipeline/build.py        // after changing rules/
 //   az deployment group create -g <hub resource group> -f pipeline/main.bicep -p dataFactoryName=<hub data factory>
 //
-// One channel per team, using the same team list as row-level security (RLS):
-//   python pipeline/build.py channels ../scripts/teams.yaml      // writes channels.local.json (git-ignored: real ids)
-//   az deployment group create ... -p @pipeline/channels.local.json
-// Pass channels.local.json on every deployment, or the schedules go back to the all-subscriptions channel only. RLS can't
-// do this filtering: Data Factory runs every query, and with RLS on it must be in allow_all. So a channel's members are who sees
-// its costs: use the same Entra group for the team's channel as for its RLS entry.
+// Channels, their teams' scopes and their webhook URLs are not in this template. The pipeline reads them on every run from
+// notifications.json in the hub storage account's config container, so adding a team needs no deployment:
 //
-// Webhook URLs are read at run time from notifications.json in the hub storage account's config container: {"<channel id>": "<url>"}.
-// Or from a Key Vault you already have: see keyVaultUri. They're never passed to this template. Never put them in this repo or in
-// teams.yaml: anyone who has one can post to the channel.
+//   {
+//     "channels": [
+//       { "id": "all", "name": "", "allCosts": true, "saveReport": false },
+//       { "id": "team-a", "name": "Team A", "allCosts": false, "scopeColumn": "SubAccountId", "scopes": ["/subscriptions/<id>"], "saveReport": false }
+//     ],
+//     "webhooks": { "all": "https://...", "team-a": "https://..." }
+//   }
 //
-// Adds to the hub, changes nothing in it: one pipeline per rule and channel, and two triggers. No new resources or permissions.
+// Whoever can change that file decides who sees which costs. Row-level security (RLS) can't do this filtering: Data Factory runs
+// every query, and with RLS on it must be in allow_all. Webhook URLs are secrets; they can be in a Key Vault instead (keyVaultUri).
+//
+// Adds to the hub, changes nothing in it: one pipeline and two triggers. No new resources or permissions.
 // The triggers are created STOPPED. Start them yourself, and stop them before redeploying (Azure can't update a running
 // trigger). Redeploying the FinOps hub itself starts every trigger in its Data Factory, including these.
 // Uses the hub's existing Data Explorer connection, so the cluster must be running when a trigger fires.
@@ -31,8 +34,8 @@ param databaseName string = 'Hub'
 @description('Optional. The hub\'s dataset for JSON files in its config container.')
 param configDataset string = 'config'
 
-@description('Optional. File in the config container with the webhook URLs. Don\'t end it in settings.json: the hub reacts to those.')
-param webhookFile string = 'notifications.json'
+@description('Optional. File in the config container with the channels. Don\'t end it in settings.json: the hub reacts to those.')
+param channelsFile string = 'notifications.json'
 
 @description('Optional. Read the webhook URLs from this existing Key Vault instead, e.g. https://<name>.vault.azure.net/. Data Factory needs Key Vault Secrets User on it.')
 param keyVaultUri string = ''
@@ -40,27 +43,13 @@ param keyVaultUri string = ''
 @description('Optional. With keyVaultUri: name of the secret for the all channel. Team channels add -<channel id>.')
 param secretName string = 'notifications-webhook'
 
-type channelType = {
-  @description('Lower-case letters, digits and dashes. Used in pipeline names and to find the webhook URL.')
-  id: string
-  @description('Shown in the message title.')
-  name: string
-  @description('True sends costs of every subscription, including costs without one.')
-  allSubscriptions: bool
-  @description('Otherwise: the column that says whose cost it is. Use the same one as in the RLS policy.')
-  scopeColumn: 'SubAccountId' | 'x_ResourceGroupName'
-  @description('The subscriptions (/subscriptions/<id>) or resource group names to include. A channel with none gets nothing.')
-  scopes: string[]
-}
-
-@description('Optional. Teams channels to post to. Default: one channel with all subscriptions.')
-param channels channelType[] = [{ id: 'all', name: '', allSubscriptions: true, scopeColumn: 'SubAccountId', scopes: [] }]
-
-@description('Optional. Ids of the channels whose Teams workflow saves the weekly report as a file (see save-report-to-files.md).')
-param reportChannels string[] = []
-
 @description('Optional. Dashboard to link to from every message.')
 param dashboardLink string = ''
+
+@description('Optional. How many channels to query at the same time. Lower it if the cluster is small or busy.')
+@minValue(1)
+@maxValue(20)
+param parallelChannels int = 4
 
 @description('Optional. Windows time zone name for the schedule, e.g. Eastern Standard Time.')
 param timeZone string = 'UTC'
@@ -70,11 +59,20 @@ param timeZone string = 'UTC'
 @maxValue(23)
 param hour int = 8
 
-var rules = loadJsonContent('rules.json')
+var queries = loadJsonContent('queries.json')
 var schedules = ['daily', 'weekly']
 var link = replace(replace(dashboardLink, '\\', '%5C'), '\'', '%27')
+var useVault = !empty(keyVaultUri)
+var vaultSecrets = '${endsWith(keyVaultUri, '/') ? keyVaultUri : '${keyVaultUri}/'}secrets/${secretName}'
 
-// A short Teams message without costs.
+// Data Factory expressions
+var config = 'activity(\'Get Channels\').output?.firstRow'
+var allWebhook = useVault ? 'activity(\'Get All-Costs Secret\').output?.value' : '${config}?.webhooks?.all'
+var webhook = useVault ? 'activity(\'Get Secret\').output?.value' : '${config}?.webhooks?[item().id]'
+// name, allCosts, scopeColumn, scopes, saveReport, date: see rules/lib/channel.kql. JSON, so a name can't change the query.
+var channelValues = 'string(createArray(item()?.name, item()?.allCosts, item()?.scopeColumn, item()?.scopes, item()?.saveReport, pipeline().parameters.date))'
+
+// A short Teams message without costs. __ID__ becomes the channel's id.
 func notice(title string, text string) string => string({
   type: 'message'
   attachments: [
@@ -92,180 +90,214 @@ func notice(title string, text string) string => string({
     }
   ]
 })
-
-// Where a channel's webhook URL comes from. Missing file, entry or secret: the run fails and the all-costs channel is told.
-func getWebhook(name string, channel string, dependsOn array, dataset string, file string, vaultUri string, secret string) object => union({
+func post(name string, dependsOn array, urlExpression string, body object) object => {
   name: name
+  type: 'WebActivity'
+  dependsOn: dependsOn
+  policy: { timeout: '0.00:02:00', retry: 2, retryIntervalInSeconds: 60, secureInput: true } // the URL is the secret
+  typeProperties: {
+    method: 'POST'
+    url: { type: 'Expression', value: '@${urlExpression}' }
+    headers: { 'Content-Type': 'application/json' }
+    body: body
+    turnOffAsync: true // Teams answers 202; don't wait for a status URL
+  }
+}
+func postNotice(name string, dependsOn array, urlExpression string, text string) object => post(name, dependsOn, urlExpression, {
+  type: 'Expression'
+  value: '@replace(replace(\'${replace(text, '\'', '\'\'')}\', \'__ID__\', replace(replace(string(item().id), \'"\', \'\'), \'\\\', \'\')), \'__SCHEDULE__\', pipeline().parameters.schedule)'
+})
+func getSecret(name string, dependsOn array, url object) object => {
+  name: name
+  type: 'WebActivity'
   dependsOn: dependsOn
   policy: { timeout: '0.00:05:00', retry: 2, retryIntervalInSeconds: 30, secureOutput: true }
-}, empty(vaultUri) ? {
-  type: 'Lookup'
-  typeProperties: {
-    source: {
-      type: 'JsonSource'
-      storeSettings: { type: 'AzureBlobFSReadSettings', recursive: false }
-      formatSettings: { type: 'JsonReadSettings' }
-    }
-    dataset: { referenceName: dataset, type: 'DatasetReference', parameters: { fileName: file } }
-    firstRowOnly: true
-  }
-} : {
-  type: 'WebActivity'
   typeProperties: {
     method: 'GET'
-    url: '${endsWith(vaultUri, '/') ? vaultUri : '${vaultUri}/'}secrets/${secret}${channel == 'all' ? '' : '-${channel}'}?api-version=7.4'
+    url: url
     authentication: { type: 'MSI', resource: 'https://${substring(environment().suffixes.keyvaultDns, 1)}' }
   }
-})
-func webhookUrl(activity string, channel string, vaultUri string) string => 'activity(\'${activity}\').output${empty(vaultUri) ? '?.firstRow?[\'${channel}\']' : '?.value'}'
-
-// one job = one rule for one channel
-var jobs = flatten(map(filter(channels, c => c.allSubscriptions || !empty(c.scopes)), c => map(
-  filter(rules, r => c.allSubscriptions || !r.allSubscriptionsOnly),
-  r => {
-    pipeline: 'notifications_${r.id}${c.id == 'all' ? '' : '_${c.id}'}'
-    channel: c.id
-    title: '${r.title}${empty(c.name) ? '' : ': ${c.name}'}'
-    schedule: r.schedule
-    reportToAll: c.id != 'all' && contains(map(channels, x => x.id), 'all') // who hears about a message that can't be delivered
-    query: replace(replace(replace(replace(c.allSubscriptions ? r.query : (any(r).?teamQuery ?? r.query),
-      '__DASHBOARD_LINK__', link),
-      '__REPORT__', contains(reportChannels, c.id) ? 'true' : 'false'),
-      '__CHANNEL__', empty(c.name) ? '' : ': ${replace(replace(c.name, '\\', ''), '"', '')}'),
-      '__SCOPE__', c.allSubscriptions ? '' : ' | where tolower(${c.scopeColumn}) in (\'${join(map(c.scopes, s => toLower(replace(replace(s, '\\', ''), '\'', ''))), '\', \'')}\')')
-  }
-)))
+}
+func fail(name string, dependsOn array, message string, code string) object => {
+  name: name
+  type: 'Fail'
+  dependsOn: dependsOn
+  typeProperties: { message: { type: 'Expression', value: message }, errorCode: code }
+}
+func on(activity string, conditions string[]) object => { activity: activity, dependencyConditions: conditions }
 
 resource dataFactory 'Microsoft.DataFactory/factories@2018-06-01' existing = {
   name: dataFactoryName
 }
 
-resource pipelines 'Microsoft.DataFactory/factories/pipelines@2018-06-01' = [
-  for job in jobs: {
-    parent: dataFactory
-    name: job.pipeline
-    properties: {
-      description: job.title
-      concurrency: 1
-      folder: { name: 'notifications' }
-      activities: concat([
-        {
-          name: 'Run Query'
-          description: 'One row per message, no rows when there is nothing to report.'
-          type: 'Lookup'
-          policy: { timeout: '0.00:15:00', retry: 2, retryIntervalInSeconds: 120 }
-          typeProperties: {
-            source: {
-              type: 'AzureDataExplorerSource'
-              query: job.query
-              queryTimeout: '00:10:00'
-            }
-            dataset: {
-              referenceName: dataExplorerConnection
-              type: 'DatasetReference'
-              parameters: { database: databaseName, table: 'unused' }
-            }
-            firstRowOnly: false
-          }
-        }
-        getWebhook('Get Webhook', job.channel, [], configDataset, webhookFile, keyVaultUri, secretName)
-        {
-          name: 'Check Webhook' // also when there's nothing to post, so a missing URL shows up before the first alert
-          type: 'IfCondition'
-          dependsOn: [{ activity: 'Get Webhook', dependencyConditions: ['Succeeded'] }]
-          typeProperties: {
-            expression: { type: 'Expression', value: '@startsWith(string(coalesce(${webhookUrl('Get Webhook', job.channel, keyVaultUri)}, \'\')), \'https://\')' }
-            ifFalseActivities: [
-              {
-                name: 'No Webhook'
-                type: 'Fail'
-                typeProperties: { message: 'No webhook URL is stored for the channel ${job.channel}.', errorCode: 'NoWebhook' }
-              }
-            ]
-          }
-        }
-        {
-          name: 'For Each Message'
-          type: 'ForEach'
-          dependsOn: [
-            { activity: 'Run Query', dependencyConditions: ['Succeeded'] }
-            { activity: 'Check Webhook', dependencyConditions: ['Succeeded'] }
-          ]
-          typeProperties: {
-            isSequential: true
-            items: { type: 'Expression', value: '@activity(\'Run Query\').output.value' }
-            activities: [
-              {
-                name: 'Post Message'
-                type: 'WebActivity'
-                policy: { timeout: '0.00:02:00', retry: 2, retryIntervalInSeconds: 60, secureInput: true } // the URL is the secret
-                typeProperties: {
-                  method: 'POST'
-                  url: { type: 'Expression', value: '@${webhookUrl('Get Webhook', job.channel, keyVaultUri)}' }
-                  headers: { 'Content-Type': 'application/json' }
-                  body: { type: 'Expression', value: '@item().Message' }
-                  turnOffAsync: true // Teams answers 202; don't wait for a status URL
-                }
-              }
-            ]
-          }
-        }
-        {
-          name: 'Post Failure Notice' // otherwise a stopped cluster looks the same as "no alerts"
-          type: 'WebActivity'
-          dependsOn: [
-            { activity: 'Run Query', dependencyConditions: ['Failed'] }
-            { activity: 'Check Webhook', dependencyConditions: ['Succeeded'] }
-          ]
-          policy: { timeout: '0.00:02:00', retry: 2, retryIntervalInSeconds: 60, secureInput: true }
-          typeProperties: {
-            method: 'POST'
-            url: { type: 'Expression', value: '@${webhookUrl('Get Webhook', job.channel, keyVaultUri)}' }
-            headers: { 'Content-Type': 'application/json' }
-            body: notice('Could not check: ${job.title}', 'The cost query failed, so this check was skipped. Is the Data Explorer cluster running? Details: Data Factory, Monitor, ${job.pipeline}.')
-            turnOffAsync: true
-          }
-        }
-      ], job.reportToAll ? [
-        // the team's webhook is missing or refused the message: tell the all-costs channel
-        getWebhook('Get All-Costs Webhook', 'all', [
-          { activity: 'Run Query', dependencyConditions: ['Succeeded'] }
-          { activity: 'For Each Message', dependencyConditions: ['Failed', 'Skipped'] }
-        ], configDataset, webhookFile, keyVaultUri, secretName)
-        {
-          name: 'Post Delivery Notice'
-          type: 'WebActivity'
-          dependsOn: [{ activity: 'Get All-Costs Webhook', dependencyConditions: ['Succeeded'] }]
-          policy: { timeout: '0.00:02:00', retry: 2, retryIntervalInSeconds: 60, secureInput: true }
-          typeProperties: {
-            method: 'POST'
-            url: { type: 'Expression', value: '@${webhookUrl('Get All-Costs Webhook', 'all', keyVaultUri)}' }
-            headers: { 'Content-Type': 'application/json' }
-            body: notice('Could not deliver: ${job.title}', 'The team\'s channel did not get this message. Is its webhook URL stored, and does its Teams workflow still exist? Details: Data Factory, Monitor, ${job.pipeline}.')
-            turnOffAsync: true
-          }
-        }
-        {
-          name: 'Mark Run Failed' // the notice succeeded, the run didn't
-          type: 'Fail'
-          dependsOn: [{ activity: 'Post Delivery Notice', dependencyConditions: ['Succeeded'] }]
-          typeProperties: { message: 'The message was not delivered to the team\'s channel.', errorCode: 'NotDelivered' }
-        }
-      ] : [])
+// for one channel; the channels are independent, so a problem with one doesn't stop the others
+var perChannel = concat(useVault ? [
+  getSecret('Get Secret', [], {
+    type: 'Expression'
+    value: '@concat(\'${vaultSecrets}\', if(equals(item().id, \'all\'), \'\', concat(\'-\', item().id)), \'?api-version=7.4\')'
+  })
+] : [], [
+  {
+    name: 'Check Channel' // before the query, so a mistake in the file shows up before the first alert
+    type: 'IfCondition'
+    dependsOn: useVault ? [on('Get Secret', ['Succeeded'])] : []
+    typeProperties: {
+      expression: {
+        type: 'Expression'
+        value: '@and(startsWith(string(coalesce(${webhook}, \'\')), \'https://\'), or(equals(item()?.allCosts, true), and(contains(createArray(\'SubAccountId\', \'x_ResourceGroupName\'), coalesce(item()?.scopeColumn, \'\')), not(empty(item()?.scopes)))))'
+      }
+      ifFalseActivities: [
+        fail('Incomplete Channel', [], '@concat(\'The channel \', item().id, \' has no webhook URL, or no scopeColumn and scopes.\')', 'IncompleteChannel')
+      ]
     }
   }
-]
+  {
+    name: 'Run Query'
+    description: 'The channel\'s message, or no row when there is nothing to report.'
+    type: 'Lookup'
+    dependsOn: [on('Check Channel', ['Succeeded'])]
+    policy: { timeout: '0.00:15:00', retry: 2, retryIntervalInSeconds: 60 }
+    typeProperties: {
+      source: {
+        type: 'AzureDataExplorerSource'
+        query: {
+          type: 'Expression'
+          value: '@replace(if(equals(pipeline().parameters.schedule, \'weekly\'), variables(\'weekly\'), variables(\'daily\')), \'__CHANNEL__\', ${channelValues})'
+        }
+        queryTimeout: '00:10:00'
+      }
+      dataset: {
+        referenceName: dataExplorerConnection
+        type: 'DatasetReference'
+        parameters: { database: databaseName, table: 'unused' }
+      }
+      firstRowOnly: true
+    }
+  }
+  {
+    name: 'Send Message'
+    type: 'IfCondition'
+    dependsOn: [on('Run Query', ['Succeeded'])]
+    typeProperties: {
+      expression: { type: 'Expression', value: '@not(empty(activity(\'Run Query\').output?.firstRow?.Message))' }
+      ifTrueActivities: [
+        post('Post Message', [], webhook, { type: 'Expression', value: '@activity(\'Run Query\').output.firstRow.Message' })
+      ]
+    }
+  }
+  postNotice('Post Not Checked', [on('Run Query', ['Failed'])], webhook, notice('Could not check: __SCHEDULE__ costs', 'The cost query failed, so this check was skipped. Details: Data Factory, Monitor, notifications.'))
+  fail('Not Checked', [on('Post Not Checked', ['Succeeded', 'Failed'])], '@concat(\'The query failed for the channel \', item().id, \'.\')', 'NotChecked') // the notice may have succeeded, the run didn't
+  postNotice('Post Not Delivered', [
+    on('Run Query', ['Succeeded', 'Skipped'])
+    on('Send Message', ['Failed', 'Skipped'])
+  ], allWebhook, notice('Could not deliver: __SCHEDULE__ costs for __ID__', 'This channel did not get its message. Is it complete in notifications.json, with the right webhook URL, and does its Teams workflow still exist? Details: Data Factory, Monitor, notifications.'))
+  fail('Not Delivered', [on('Post Not Delivered', ['Succeeded', 'Failed'])], '@concat(\'The message was not delivered to the channel \', item().id, \'.\')', 'NotDelivered')
+])
+
+resource pipeline 'Microsoft.DataFactory/factories/pipelines@2018-06-01' = {
+  parent: dataFactory
+  name: 'notifications'
+  properties: {
+    description: 'Cost alerts (schedule = daily) or the cost digest (schedule = weekly) for every channel in ${channelsFile}.'
+    concurrency: 1
+    folder: { name: 'notifications' }
+    parameters: {
+      schedule: { type: 'string', defaultValue: 'daily' } // daily or weekly
+      channel: { type: 'string', defaultValue: '' } // one channel's id; empty = all of them
+      date: { type: 'string', defaultValue: '' } // last day to look at, e.g. 2026-10-15; empty = two days ago
+    }
+    variables: {
+      // not in an expression: those are limited to 8,192 characters
+      daily: { type: 'String', defaultValue: replace(queries.daily, '__DASHBOARD_LINK__', link) }
+      weekly: { type: 'String', defaultValue: replace(queries.weekly, '__DASHBOARD_LINK__', link) }
+    }
+    activities: concat([
+      {
+        name: 'Get Channels'
+        type: 'Lookup'
+        policy: { timeout: '0.00:05:00', retry: 2, retryIntervalInSeconds: 30, secureOutput: true } // has the webhook URLs
+        typeProperties: {
+          source: {
+            type: 'JsonSource'
+            storeSettings: { type: 'AzureBlobFSReadSettings', recursive: false }
+            formatSettings: { type: 'JsonReadSettings' }
+          }
+          dataset: { referenceName: configDataset, type: 'DatasetReference', parameters: { fileName: channelsFile } }
+          firstRowOnly: true
+        }
+      }
+      {
+        name: 'Choose Channels'
+        type: 'Filter'
+        dependsOn: [on('Get Channels', ['Succeeded'])]
+        typeProperties: {
+          items: { type: 'Expression', value: '@${config}.channels' } // without the URLs: this shows in the run history
+          condition: { type: 'Expression', value: '@or(empty(pipeline().parameters.channel), equals(item().id, pipeline().parameters.channel))' }
+        }
+      }
+      {
+        name: 'Check Parameters'
+        type: 'IfCondition'
+        dependsOn: [on('Choose Channels', ['Succeeded'])]
+        typeProperties: {
+          expression: {
+            type: 'Expression'
+            value: '@and(contains(createArray(\'daily\', \'weekly\'), pipeline().parameters.schedule), greater(activity(\'Choose Channels\').output.filteredItemsCount, 0))'
+          }
+          ifFalseActivities: [
+            fail('Nothing To Do', [], '@concat(\'No channel \', pipeline().parameters.channel, \' in ${channelsFile}, or the schedule is not daily or weekly.\')', 'NothingToDo')
+          ]
+        }
+      }
+      {
+        name: 'Check Hub' // once, so a stopped cluster gives one notice and not one per channel
+        type: 'Lookup'
+        dependsOn: [on('Check Parameters', ['Succeeded'])]
+        policy: { timeout: '0.00:05:00', retry: 2, retryIntervalInSeconds: 120 }
+        typeProperties: {
+          source: { type: 'AzureDataExplorerSource', query: 'Costs_v1_2() | take 1 | project Ready = 1', queryTimeout: '00:02:00' }
+          dataset: {
+            referenceName: dataExplorerConnection
+            type: 'DatasetReference'
+            parameters: { database: databaseName, table: 'unused' }
+          }
+          firstRowOnly: true
+        }
+      }
+      {
+        name: 'For Each Channel'
+        type: 'ForEach'
+        dependsOn: concat([on('Check Hub', ['Succeeded'])], useVault ? [on('Get All-Costs Secret', ['Completed'])] : [])
+        typeProperties: {
+          isSequential: false
+          batchCount: parallelChannels
+          items: { type: 'Expression', value: '@activity(\'Choose Channels\').output.value' }
+          activities: perChannel
+        }
+      }
+      post('Post Hub Notice', concat([on('Check Hub', ['Failed'])], useVault ? [on('Get All-Costs Secret', ['Succeeded'])] : []), allWebhook, {
+        type: 'Expression'
+        value: '@replace(\'${notice('Could not check: __SCHEDULE__ costs', 'The cost query failed, so no channel was checked. Is the Data Explorer cluster running? Details: Data Factory, Monitor, notifications.')}\', \'__SCHEDULE__\', pipeline().parameters.schedule)'
+      })
+      fail('No Hub', [on('Post Hub Notice', ['Succeeded', 'Failed'])], 'The hub could not be queried.', 'NoHub')
+    ], useVault ? [
+      getSecret('Get All-Costs Secret', [on('Check Parameters', ['Succeeded'])], { type: 'Expression', value: '${vaultSecrets}?api-version=7.4' })
+    ] : [])
+  }
+}
 
 resource triggers 'Microsoft.DataFactory/factories/triggers@2018-06-01' = [
   for schedule in schedules: {
     parent: dataFactory
     name: 'notifications_${schedule}'
-    dependsOn: [pipelines]
     properties: {
       type: 'ScheduleTrigger'
-      pipelines: map(filter(jobs, j => j.schedule == schedule), j => {
-        pipelineReference: { type: 'PipelineReference', referenceName: j.pipeline }
-      })
+      pipelines: [
+        {
+          pipelineReference: { type: 'PipelineReference', referenceName: pipeline.name }
+          parameters: { schedule: schedule }
+        }
+      ]
       typeProperties: {
         recurrence: {
           frequency: schedule == 'daily' ? 'Day' : 'Week'
@@ -279,4 +311,4 @@ resource triggers 'Microsoft.DataFactory/factories/triggers@2018-06-01' = [
   }
 ]
 
-output pipelineNames array = [for job in jobs: job.pipeline]
+output pipelineName string = pipeline.name

@@ -3,6 +3,7 @@
 // How "normal" is worked out: lib/spike.kql.
 // "User" = the first of ownerTags the resource has (any letter case). Resources with none of them are judged by resource
 // group instead, so the rule works on a hub without owner tags; to turn that off, make the fallback ''.
+// The toolkit has no query for this one. Cost is defined as in the hub dashboard: sum(EffectiveCost) from Costs_v1_2, all charge categories.
 // Parameters (from user-spike.json): sensitivity (higher = fewer alerts), historyDays, minHistoryDays, minIncrease, lagDays
 let ownerTags = dynamic(['creator', 'createdby', 'created-by', 'owner']);   // lower case, most trusted first
 let day = startofday(ago(lagDays * 1d));

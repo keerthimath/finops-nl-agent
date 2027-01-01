@@ -1,4 +1,4 @@
-// Digest rows + the week's alerts -> the weekly report as one HTML page per currency. reports: columns Currency, Name (file name), Html.
+// Digest rows + the week's alerts -> the weekly report as one HTML page, currency by currency. reports: columns Name (file name), Html; no row without data.
 // Expects: ruleTitle, lag, reportItems = digest rows, weekAlerts = the daily rules' rows for the 7 days.
 // Plain tables, inline styles and no scripts, SVG or web fonts, so it opens anywhere and converts to PDF.
 // Every name comes from tags or resources, so it goes through esc().
@@ -72,10 +72,12 @@ let parts = union
     (reportTotals | join kind=leftanti reportAlerts on $left.Currency == $right.Card | project Currency, Seq = 70, Part = strcat(heading('Alerts this week'), '<p style="margin:0">None.</p>')),
     (reportTotals | project Currency, Seq = 90, Part = '<p style="margin:24px 0 0 0;font-size:9pt;color:#666666">Effective cost from the FinOps hub. Bars are drawn to scale within each table. Costs can still change for a few days after the week ends.</p>');
 let reports = parts
-| order by Currency asc, Seq asc
-| summarize Body = make_list(Part) by Currency
-| project Currency,
-    Name = strcat(replace_regex(ruleTitle, @'\s*[\\/:*?"<>|#%~&{}]+\s*', ' - '), ' ', format_datetime(reportDay, 'yyyy-MM-dd'), ' ', Currency, '.html'),
+| join kind=inner (reportTotals | project Currency, Cur) on Currency
+| order by Cur desc, Currency asc, Seq asc
+| summarize Body = make_list(Part)
+| where array_length(Body) > 0
+| project
+    Name = strcat(replace_regex(ruleTitle, @'\s*[\\/:*?"<>|#%~&{}]+\s*', ' - '), ' ', format_datetime(reportDay, 'yyyy-MM-dd'), '.html'),
     Html = strcat('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>', esc(ruleTitle),
         '</title><style>@page{size:A4;margin:8mm}@media print{body{padding:0!important;max-width:none!important}}tr{page-break-inside:avoid}@media screen and (max-width:600px){.p{display:none}.t{padding:6px!important}.f{font-size:12pt!important}.b{font-size:4pt!important}}</style></head><body style="margin:0 auto;padding:12px;max-width:820px;background:#ffffff;color:#191919;font-family:Segoe UI,Helvetica,Arial,sans-serif;font-size:10pt">',
         strcat_array(Body, ''), '</body></html>');

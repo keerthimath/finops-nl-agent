@@ -26,7 +26,9 @@ import digest
 
 RULES = Path(__file__).resolve().parent / "rules"
 COLUMNS = {"Subject", "Day", "Current", "Baseline", "Currency", "BaselineLabel", "Drivers", "TrendDays", "TrendCosts"}
-MAX_ITEMS = 5               # per message; the rest become "+N more"
+MAX_ITEMS = 5               # per Discord message; the rest become "+N more"
+TEAMS_ITEMS = 4             # per section of a Teams card, so that three full sections stay under TEAMS_MAX_BYTES
+DAILY_TITLE = "Unusual costs"
 TEAMS_TREND_DAYS = 8        # up to the same weekday a week earlier; more bars make the card too long on a phone
 TEAMS_MAX_BYTES = 28_000    # Teams Workflows webhook limit
 ENV = {"discord": "DISCORD_WEBHOOK_URL", "teams": "TEAMS_WEBHOOK_URL"}
@@ -144,38 +146,42 @@ def discord(rule: dict, rows: list[dict], link: str | None = None) -> dict:
             "allowed_mentions": {"parse": []}}   # a tag value like "@everyone" must not ping anyone
 
 
-def teams(rule: dict, rows: list[dict], link: str | None = None, items: int = MAX_ITEMS) -> dict:
-    body = [{"type": "TextBlock", "size": "Large", "weight": "Bolder", "wrap": True, "text": rule["title"]},
-            {"type": "TextBlock", "isSubtle": True, "spacing": "None", "wrap": True,
-             "text": f"{len(rows)} on {rows[0]['Day'][:10]} (UTC)"
-                     + (f", showing the {items} largest" if len(rows) > items else "")}]
-    for row in rows[:items]:
-        d = describe(row)
-        trend = d["trend"][-TEAMS_TREND_DAYS:]
-        facts = [{"title": d["current_label"], "value": d["current"]}, {"title": d["baseline_label"], "value": d["baseline"]},
-                 {"title": "Change", "value": d["change"]}]
-        if d["drivers"]:
-            facts.append({"title": "What went up", "value": plain("; ".join(d["drivers"]))})
-        body.append({"type": "Container", "separator": True, "spacing": "Medium", "items": [
-            # not a TextBlock: Teams would turn an email address into a link. No markdown here, so nothing to escape.
-            {"type": "RichTextBlock", "inlines": [{"type": "TextRun", "weight": "Bolder", "color": "Attention",
-                                                   "text": " ".join(d["subject"].split())[:200]}]},
-            {"type": "FactSet", "facts": facts},
-            # sideways bars with the amount beside each: the phone app cuts off the numbers on a chart's scale
-            {"type": "Chart.HorizontalBar", "displayMode": "AbsoluteNoAxis", "title": f"Daily {'usage' if row['Currency'] == 'DBU' else 'cost'} ({row['Currency']})",
-             "data": [{"x": x[5:], "y": y, "color": "categoricalBlue"} for x, y in trend[:-1]]
-                     + [{"x": x[5:], "y": y, "color": "attention"} for x, y in trend[-1:]],   # the unusual day
-             # clients that can't draw charts show this instead
-             "fallback": {"type": "TextBlock", "fontType": "Monospace", "text": sparkline([c for _, c in trend])}}]})
+def teams(found: list[tuple[dict, list[dict]]], link: str | None = None, title: str = DAILY_TITLE) -> dict:
+    """One card for all daily rules, with a section for each rule that found something."""
+    found = [(rule, rows) for rule, rows in found if rows]
+    body = [{"type": "TextBlock", "size": "Large", "weight": "Bolder", "wrap": True, "text": title},
+            {"type": "TextBlock", "isSubtle": True, "spacing": "None", "wrap": True, "text": f"{found[0][1][0]['Day'][:10]} (UTC)"}]
+    for rule, rows in found:
+        more = f", showing the {TEAMS_ITEMS} largest" if len(rows) > TEAMS_ITEMS else ""
+        body.append({"type": "TextBlock", "weight": "Bolder", "separator": True, "spacing": "Large", "wrap": True,
+                     "text": f"{rule['section']} ({len(rows)}{more})"})
+        body += [teams_item(row) for row in rows[:TEAMS_ITEMS]]
     card = {"type": "AdaptiveCard", "$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "version": "1.5",
             "msteams": {"width": "Full"}, "body": body}
     if link:
         card["actions"] = [{"type": "Action.OpenUrl", "title": "Open dashboard", "url": link}]
-    msg = {"type": "message", "attachments": [
+    return {"type": "message", "attachments": [
         {"contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": None, "content": card}]}
-    if len(json.dumps(msg).encode()) > TEAMS_MAX_BYTES and items > 1:
-        return teams(rule, rows, link, items - 1)
-    return msg
+
+
+def teams_item(row: dict) -> dict:
+    d = describe(row)
+    trend = d["trend"][-TEAMS_TREND_DAYS:]
+    facts = [{"title": d["current_label"], "value": d["current"]}, {"title": d["baseline_label"], "value": d["baseline"]},
+             {"title": "Change", "value": d["change"]}]
+    if d["drivers"]:
+        facts.append({"title": "What went up", "value": plain("; ".join(d["drivers"]))})
+    return {"type": "Container", "separator": True, "spacing": "Medium", "items": [
+        # not a TextBlock: Teams would turn an email address into a link. No markdown here, so nothing to escape.
+        {"type": "RichTextBlock", "inlines": [{"type": "TextRun", "weight": "Bolder", "color": "Attention",
+                                               "text": " ".join(d["subject"].split())[:200]}]},
+        {"type": "FactSet", "facts": facts},
+        # sideways bars with the amount beside each: the phone app cuts off the numbers on a chart's scale
+        {"type": "Chart.HorizontalBar", "displayMode": "AbsoluteNoAxis", "title": f"Daily {'usage' if row['Currency'] == 'DBU' else 'cost'} ({row['Currency']})",
+         "data": [{"x": x[5:], "y": y, "color": "categoricalBlue"} for x, y in trend[:-1]]
+                 + [{"x": x[5:], "y": y, "color": "attention"} for x, y in trend[-1:]],   # the unusual day
+         # clients that can't draw charts show this instead
+         "fallback": {"type": "TextBlock", "fontType": "Monospace", "text": sparkline([c for _, c in trend])}}]}
 
 
 TEMPLATES = {"discord": discord, "teams": teams}
@@ -241,6 +247,12 @@ def main(argv=None) -> int:
     def query(rule, params, columns):
         return run_query(a.cluster, a.database, render_query(rule, params), token, columns)
 
+    if a.target == "teams" and (daily := [r for r in chosen if r.get("kind") != "digest"]):   # one card for all of them
+        found = [(r, query(r, overrides, COLUMNS)) for r in daily]
+        print(", ".join(f"{r['id']}: {len(rows)}" for r, rows in found), file=sys.stderr)
+        if any(rows for _, rows in found):
+            post(url, teams(found, a.link)) if a.send else print(json.dumps(teams(found, a.link), indent=2, ensure_ascii=False))
+        chosen = [r for r in chosen if r not in daily]
     for rule in chosen:
         if rule.get("kind") == "digest":
             for message in digest_messages(rule, rules, overrides, a.target, a.link, query):

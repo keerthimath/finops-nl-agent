@@ -1,6 +1,7 @@
 {
   "id": "cost-anomaly",
   "title": "Unusual subscription cost",
+  "section": "Subscriptions",
   "severity": "warning",
   "schedule": "daily",
   "channel": "finops",

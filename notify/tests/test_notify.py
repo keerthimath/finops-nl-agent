@@ -22,6 +22,7 @@ import notify  # noqa: E402
 
 EMULATOR = os.environ.get("KUSTO_EMULATOR", "http://127.0.0.1:8080")
 DB = "NetDefaultDB"
+LINK = "https://example.com/d"
 DAY = dt.datetime.now(dt.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - dt.timedelta(days=2)
 
 
@@ -131,65 +132,129 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(down["Name"], "sub-drop-Storage")   # no "(no resource group)" suffix
         for target in ("discord", "teams"):
             messages = notify.digest_messages(rule, list(self.rules.values()), {}, target, None, self.query)
-            self.assertEqual(len(messages), 2)   # USD and EUR are never added up
+            self.assertEqual(sum(len(m.get("attachments", [0])) for m in messages), 2)   # USD and EUR are never added up
             self.assertIn("ten@example.com", json.dumps(messages[0]))   # the week's alerts are listed
-            self.assertLessEqual(max(len(json.dumps(m).encode()) for m in messages), notify.TEAMS_MAX_BYTES)
+            self.assertLessEqual(max(len(json.dumps(c).encode()) for m in messages for c in m.get("attachments", [m])), notify.TEAMS_MAX_BYTES)   # per card
 
     def test_weekly_digest_without_data(self):
         messages = notify.digest_messages(self.rules["weekly-digest"], [], {"lagDays": 900}, "discord", None, self.query)
         self.assertIn("No cost data", messages[0]["embeds"][0]["description"])
 
-    def kql_messages(self, rule, rules=(), lag=None, scope="", channel="", report="false"):
-        kql = build.compile_rule(rule, list(rules), lag).replace(build.LINK, "https://example.com/d")
-        kql = kql.replace(build.SCOPE, scope).replace(build.CHANNEL, channel).replace(build.REPORT, report)
+    def kql_messages(self, schedule, rules=None, lag=None, **channel):
+        """The messages the pipeline would post to one channel. Default: the all-costs channel."""
+        kql = build.compile_schedule(schedule, rules or list(self.rules.values()), lag).replace(build.LINK, LINK)
+        kql = kql.replace(build.CHANNEL, build.channel(**(channel or {"all_costs": True})))
         return [json.loads(r["Message"]) for r in notify.run_query(EMULATOR, DB, kql, None, {"Message"})]
 
-    def test_pipeline_queries_build_the_same_cards(self):
+    def scoped(self, scope):
+        return lambda rule, params, columns=notify.COLUMNS: notify.run_query(EMULATOR, DB, notify.render_query(rule, params, scope), None, columns)
+
+    def daily_card(self, query, rules=None, title=notify.DAILY_TITLE):
+        return [notify.teams([(r, query(r, {})) for r in rules or self.rules.values() if r["enabled"] and r["schedule"] == "daily"], LINK, title)]
+
+    def test_daily_query_builds_the_same_card(self):
         """Data Factory runs KQL only, so the Teams layout exists twice: both must give the same card."""
-        rules, link = list(self.rules.values()), "https://example.com/d"
-        for rule in rules:
-            with self.subTest(rule["id"]):
-                want = (notify.digest_messages(rule, rules, {}, "teams", link, self.query) if rule.get("kind")
-                        else [notify.teams(rule, self.query(rule, {}), link)])
-                self.assertEqual(self.kql_messages(rule, rules), want)
-        self.assertEqual(self.kql_messages(self.rules["user-spike"], scope=notify.scope_filter(["/subscriptions/none"])), [])   # nothing to report: no message
-        digest_rule = self.rules["weekly-digest"]
-        self.assertEqual(self.kql_messages(digest_rule, rules, 900),
-                         notify.digest_messages(digest_rule, rules, {"lagDays": 900}, "teams", link, self.query))
+        got = self.kql_messages("daily")
+        self.assertEqual(got, self.daily_card(self.query))
+        headings = [b["text"] for b in got[0]["attachments"][0]["content"]["body"] if b.get("separator") and b["type"] == "TextBlock"]
+        self.assertEqual([h.split(" (")[0] for h in headings], ["Subscriptions", "Users and resource groups"])   # one message, two sections
+        on = [{**r, "enabled": True} for r in self.rules.values()]   # with the Databricks rule
+        self.assertEqual(self.kql_messages("daily", on), self.daily_card(self.query, on))
 
-    def test_team_channel_shows_only_its_subscriptions(self):
-        team = ["/subscriptions/Sub-Spike", "/subscriptions/sub-flat"]
-        scope = notify.scope_filter(team)
-        rules = [r for r in self.rules.values() if r["enabled"]]
-        scoped = lambda rule, params, columns=notify.COLUMNS: notify.run_query(EMULATOR, DB, notify.render_query(rule, params, scope), None, columns)
-        for rule in rules:
-            with self.subTest(rule["id"]):
-                got = self.kql_messages(rule, rules, scope=scope, channel=": Team A")
-                titled = {**rule, "title": rule["title"] + ": Team A"}
-                link = "https://example.com/d"
-                want = (notify.digest_messages(titled, rules, {}, "teams", link, scoped) if rule.get("kind")
-                        else [notify.teams(titled, scoped(rule, {}), link)])
-                self.assertEqual(got, want)
-                text = json.dumps(got)
-                self.assertIn("sub-spike" if rule["id"] != "user-spike" else "rg-spike", text)
-                for other in ("example.com\"", "users", "sub-drop", "sub-growing", "sub-weekly", "EUR"):
-                    self.assertNotIn(other, text)
-        # the digest's total is that of the team's subscriptions
-        total = next(r for r in scoped(self.rules["weekly-digest"], {}, digest.COLUMNS) if r["Section"] == "total")
-        self.assertAlmostEqual(total["Current"], sum(c for o, s, *_, c, _ in fake_costs() if s in ("sub-spike", "sub-flat") and -6 <= o <= 0), delta=0.1)
-        # someone new is compared with their own team only: 20 a day is ordinary among all users, not among small ones
-        nobody = notify.scope_filter(["/subscriptions/none"])
-        self.assertEqual(self.kql_messages(self.rules["user-spike"], scope=nobody), [])
-        with self.assertRaises(SystemExit):   # scope left out: no query, rather than everyone's costs
-            notify.run_query(EMULATOR, DB, build.compile_rule(self.rules["user-spike"], []), None, {"Message"})
+    def test_weekly_query_builds_the_same_card(self):
+        rule, rules = self.rules["weekly-digest"], list(self.rules.values())
+        got = self.kql_messages("weekly")
+        self.assertEqual(got, notify.digest_messages(rule, rules, {}, "teams", LINK, self.query))
+        self.assertEqual([len(m["attachments"]) for m in got], [2])   # USD and EUR: one message, two cards
+        self.assertEqual(self.kql_messages("weekly", lag=900), notify.digest_messages(rule, rules, {"lagDays": 900}, "teams", LINK, self.query))
 
-    def test_team_split_by_resource_group(self):
-        scope = notify.scope_filter(["rg-SPIKE"], "x_ResourceGroupName")
-        for name in ("user-spike", "cost-anomaly", "weekly-digest"):
-            text = json.dumps(self.kql_messages(self.rules[name], [r for r in self.rules.values() if r["enabled"]], scope=scope))
-            self.assertIn("spike", text)
-            for other in ("rg-flat", "rg-users", "sub-flat", "sub-drop", "EUR"):
-                self.assertNotIn(other, text)
+    def test_team_channel_shows_only_its_costs(self):
+        others = ("example.com\"", "\"users", "rg-users", "sub-drop", "sub-growing", "sub-weekly", "EUR", "DBU")
+        for column, team, more in (("SubAccountId", ["/subscriptions/Sub-Spike", "/subscriptions/sub-flat"], ()),
+                                   ("x_ResourceGroupName", ["rg-SPIKE"], ("rg-flat", "sub-flat"))):
+            query = self.scoped(notify.scope_filter(team, column))
+            channel = {"name": "Team A", "column": column, "scopes": team, "report": True}
+            on = [{**r, "enabled": True} for r in self.rules.values()]   # the Databricks rule can't be limited, so teams don't get it
+            limited = [r for r in on if not r.get("allSubscriptionsOnly")]
+            with self.subTest(column):
+                got = self.kql_messages("daily", on, **channel)
+                self.assertEqual(got, self.daily_card(query, limited, notify.DAILY_TITLE + ": Team A"))
+                (week,) = self.kql_messages("weekly", on, **channel)
+                report = week.pop("report")
+                titled = {**self.rules["weekly-digest"], "title": "Weekly cost digest: Team A"}
+                self.assertEqual([week], notify.digest_messages(titled, limited, {}, "teams", LINK, query))
+                for text in (json.dumps(got), json.dumps(week), report["html"]):
+                    self.assertIn("spike", text)
+                    for other in others + more:
+                        self.assertNotIn(other.strip('"') if text == report["html"] and other != "\"users" else other, text)
+        total = next(r for r in self.scoped(notify.scope_filter(["/subscriptions/sub-spike"]))(self.rules["weekly-digest"], {}, digest.COLUMNS) if r["Section"] == "total")
+        self.assertAlmostEqual(total["Current"], sum(c for o, s, *_, c, _ in fake_costs() if s == "sub-spike" and -6 <= o <= 0), delta=0.1)
+
+    def test_incomplete_channels_get_nothing(self):
+        for bad in ({"name": "no scopes", "column": "SubAccountId"}, {"column": "SubAccountId", "scopes": [""]}, {"column": "x_ResourceGroupName", "scopes": [""]},
+                    {"column": "Tags", "scopes": ["/subscriptions/sub-spike"]}, {"scopes": ["/subscriptions/sub-spike"]}, {"all_costs": "yes"}, {"all_costs": None},
+                    {"column": "SubAccountId", "scopes": ["') or true //", "x\"]) or true //"]}):
+            with self.subTest(str(bad)):
+                self.assertEqual(self.kql_messages("daily", **bad), [])
+        with self.assertRaises(SystemExit):   # not filled in: no query, rather than everyone's costs
+            notify.run_query(EMULATOR, DB, build.compile_schedule("daily", list(self.rules.values())), None, {"Message"})
+        nulls = build.compile_schedule("daily", list(self.rules.values())).replace(build.CHANNEL, "[null,null,null,null,null,\"\"]")
+        self.assertEqual(notify.run_query(EMULATOR, DB, nulls, None, {"Message"}), [])
+
+    def test_names_and_dates(self):
+        name = "O'Brien \"x\" \\ ] é"
+        (got,) = self.kql_messages("daily", name=name, column="SubAccountId", scopes=["/subscriptions/sub-spike"])
+        self.assertEqual(got["attachments"][0]["content"]["body"][0]["text"], "Unusual costs: " + name)
+        self.assertEqual(self.kql_messages("daily", all_costs=True, date=DAY.date().isoformat()), self.kql_messages("daily"))
+        before = self.kql_messages("daily", all_costs=True, date=(DAY - dt.timedelta(days=1)).date().isoformat())
+        self.assertIn((DAY - dt.timedelta(days=1)).date().isoformat() + " (UTC)", json.dumps(before))
+        self.assertNotIn("ten@example.com", json.dumps(before))
+
+    def test_totals_match_the_dashboard(self):
+        """The hub dashboard's own definition: sum(EffectiveCost) from Costs_v1_2, all charge categories, per currency."""
+        ours = self.query(self.rules["weekly-digest"], {"topItems": 1000}, digest.COLUMNS)
+        first = (DAY - dt.timedelta(days=6)).date().isoformat()
+        for section, by in (("day", "format_datetime(startofday(ChargePeriodStart), 'yyyy-MM-dd')"), ("service", "ServiceName"), ("resourceGroup", "tolower(x_ResourceGroupName)")):
+            kql = (f"Costs_v1_2 | where ChargePeriodStart >= datetime({first}) and ChargePeriodStart < datetime({first}) + 7d"
+                   f" | summarize Current = round(sum(EffectiveCost), 2) by Name = {by}, Currency = BillingCurrency | where Current > 0")
+            theirs = {(r["Name"] or "(no resource group)", r["Currency"]): r["Current"] for r in notify.run_query(EMULATOR, DB, kql, None, {"Name", "Currency", "Current"})}
+            self.assertEqual({(r["Name"], r["Currency"]): r["Current"] for r in ours if r["Section"] == section and r["Current"]}, theirs, section)
+
+    def test_rows_survive_being_packed(self):
+        """build.once() carries the rows as JSON: names that look like dates or numbers must come back unchanged."""
+        names = ["2026-01-01", "2026-01-01T00:00:00Z", "1.50", "true", "null", "", " a ", "O'Brien \"x\" \\ ] é", '{"a":1}']
+        rows = ", ".join(f"{json.dumps(n)}, {i + 0.25}" for i, n in enumerate(names))
+        kql = build.once("rows", f"datatable(Name:string, V:real)[{rows}]", {"Name": "string", "V": "double"}) + "rows | order by V asc"
+        got = notify.run_query(EMULATOR, DB, kql, None, {"Name", "V"})
+        self.assertEqual([(r["Name"], r["V"]) for r in got], [(n, i + 0.25) for i, n in enumerate(names)])
+        none = build.once("rows", "datatable(Name:string)[]", {"Name": "string"}) + "rows"
+        self.assertEqual(notify.run_query(EMULATOR, DB, none, None, {"Name"}), [])
+
+    def test_twenty_teams(self):
+        """Every team gets its own spike and nobody else's, and the teams' totals add up to everything."""
+        teams = [f"rg-team{i:02}" for i in range(20)]
+        mgmt(".drop table FakeTeams ifexists")
+        mgmt(".create table FakeTeams (ChargePeriodStart:datetime, SubAccountId:string, SubAccountName:string, Tags:dynamic, x_ResourceGroupName:string, ResourceName:string,"
+             " ServiceName:string, ChargeCategory:string, EffectiveCost:real, BillingCurrency:string)")
+        mgmt(".ingest inline into table FakeTeams with (format=multijson) <|\n" + "\n".join(json.dumps({
+            "ChargePeriodStart": (DAY + dt.timedelta(days=o)).isoformat(), "SubAccountId": "/subscriptions/shared", "SubAccountName": "shared", "Tags": {"owner": f"{t}@example.com"},
+            "x_ResourceGroupName": t.upper(), "ResourceName": f"{t}-vm", "ServiceName": "Storage", "ChargeCategory": "Usage", "EffectiveCost": 100.0 + i if o == 0 else 10.0 + o % 2,
+            "BillingCurrency": "USD"}) for i, t in enumerate(teams) for o in range(-60, 1)))
+        mgmt(".create-or-alter function Costs_v1_2() { FakeTeams }")
+        try:
+            total = 0
+            for i, t in enumerate(teams):
+                text = json.dumps(self.kql_messages("daily", name=t, column="x_ResourceGroupName", scopes=[t]))
+                self.assertIn(f"{t}@example.com", text)
+                self.assertIn(f"{100 + i}.00 USD", text)
+                self.assertEqual([x for x in teams if x in text.lower()], [t])
+                rows = self.scoped(notify.scope_filter([t], "x_ResourceGroupName"))(self.rules["weekly-digest"], {}, digest.COLUMNS)
+                total += next(r["Current"] for r in rows if r["Section"] == "total")
+            everything = next(r["Current"] for r in self.query(self.rules["weekly-digest"], {}, digest.COLUMNS) if r["Section"] == "total")
+            self.assertAlmostEqual(total, everything, delta=0.1)
+        finally:
+            mgmt(".create-or-alter function Costs_v1_2() { FakeCosts }")
+            mgmt(".drop table FakeTeams")
 
     def test_report(self):
         sys.path.insert(0, str(Path(build.__file__).resolve().parents[1] / "samples"))
@@ -206,42 +271,34 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(get(rows=[], alerts=[]), [])   # no data: no file; the message says why
 
     def test_digest_carries_the_report(self):
-        rules, rule = [r for r in self.rules.values() if r["enabled"]], self.rules["weekly-digest"]
-        for scope in ("", notify.scope_filter(["/subscriptions/sub-spike", "/subscriptions/sub-flat"])):
-            cards = self.kql_messages(rule, rules, scope=scope)
-            found = self.kql_messages(rule, rules, scope=scope, report="true")
-            reports = [m.pop("report") for m in found]
-            self.assertEqual(found, cards)   # the card itself doesn't change
-            self.assertEqual(len({r["name"] for r in reports}), len(cards))
-            self.assertIn("sub-spike", reports[0]["html"])
-            if scope:
-                for other in ("example.com", "rg-users", "sub-drop", "sub-growing", "sub-weekly", "EUR"):
-                    self.assertNotIn(other, reports[0]["html"])
-            else:
-                self.assertIn("newsmall@example.com", reports[0]["html"])   # beyond the card's top 5
-        self.assertNotIn("report", self.kql_messages(rule, rules, 900, report="true")[0])   # no data: no file
+        (plain,), (found,) = self.kql_messages("weekly"), self.kql_messages("weekly", all_costs=True, report=True)
+        report = found.pop("report")
+        self.assertEqual(found, plain)   # the cards themselves don't change
+        self.assertIn("newsmall@example.com", report["html"])   # beyond the card's top 5
+        self.assertLess(report["html"].index("amounts in USD"), report["html"].index("amounts in EUR"))   # one file for both
+        self.assertEqual(report["name"], f"Weekly cost digest {DAY.date().isoformat()}.html")
+        self.assertNotIn("report", self.kql_messages("weekly", lag=900, all_costs=True, report=True)[0])   # no data: no file
 
     def test_missing_data_is_reported(self):
-        scope = notify.scope_filter(["/subscriptions/sub-flat"])
-        for name in ("user-spike", "cost-anomaly"):
-            for limit in ("", scope):
-                got = self.kql_messages(self.rules[name], lag=500, scope=limit, channel=": Team A")
-                self.assertEqual(len(got), 1)
-                self.assertIn("Could not check: " + self.rules[name]["title"] + ": Team A", json.dumps(got))
+        for channel in ({"all_costs": True}, {"column": "SubAccountId", "scopes": ["/subscriptions/sub-flat"]}):
+            got = self.kql_messages("daily", lag=500, name="Team A", **channel)
+            self.assertEqual(len(got), 1)
+            self.assertIn("Could not check: Unusual costs: Team A", json.dumps(got))
 
     def test_pipeline_cards_with_awkward_rows(self):
         rows = [row(f"@every|one [x](http://evil) `{i}`  \\ " + "n" * 500, Current=1234567.891 - i) for i in range(12)]
         rows += [row("", Current=2.0, Baseline=0.0, Drivers=[], TrendCosts=[0.0] * 14 + [-3.0]),
                  row("quote\" ' é", Current=1.5, Currency="DBU", Drivers=[{"name": "", "increase": 1000.0}])]
-        fake = lambda rows, columns, **kw: {"id": "fake", "title": "It's \"fake\"", "schedule": "daily", "enabled": True, "parameters": {"lagDays": 2}, **kw,
+        fake = lambda rows, columns, **kw: {"id": "fake", "title": "It's \"fake\"", "section": "Fake", "schedule": "daily", "enabled": True, "parameters": {"lagDays": 2}, **kw,
             "query": "print R = parse_json(" + json.dumps(json.dumps(rows)) + ")\n| mv-expand R\n| project " + ", ".join(
                 f"{c} = " + (t if "(" in t else f"{t}(R.{c})") for c, t in columns.items())}
         types = {"Subject": "tostring", "Day": "todatetime", "Current": "toreal", "Baseline": "toreal", "Currency": "tostring",
                  "BaselineLabel": "tostring", "Drivers": "todynamic", "TrendDays": "todynamic", "TrendCosts": "todynamic"}
         for part in (rows, rows[-2:], rows[-1:]):
             rule = fake(part, types)
-            messages = self.kql_messages(rule)
-            self.assertEqual(messages, [notify.teams(rule, sorted(part, key=lambda r: r["Baseline"] - r["Current"]), "https://example.com/d")])
+            rules = [{**rule, "id": f"fake{i}"} for i in range(3)]   # three full sections must still fit in one message
+            messages = self.kql_messages("daily", rules)
+            self.assertEqual(messages, [notify.teams([(r, sorted(part, key=lambda r: r["Baseline"] - r["Current"])) for r in rules], LINK)])
             self.assertLessEqual(len(json.dumps(messages[0]).encode()), notify.TEAMS_MAX_BYTES)
         # digest: one day of data only, long names, a leftover to add up, and more alerts than fit
         day = DAY.date().isoformat()
@@ -255,7 +312,7 @@ class RuleTests(unittest.TestCase):
         alerts = fake(rows, types)
         week = sorted(rows, key=lambda r: r["Baseline"] - r["Current"]) * 7
         want = digest.teams(rule, digest.summarize(items, week, DAY.date()), notify.money, notify.plain, notify.sparkline, "https://example.com/d")
-        got = self.kql_messages(rule, [alerts])
+        got = self.kql_messages("weekly", [rule, alerts])
         # the fake alerts carry the same date on all 7 replays, so only the order between equal days differs
         rows_of = lambda m: [b for b in m["attachments"][0]["content"]["body"] if b["type"] == "Table"].pop()["rows"]
         self.assertEqual(len(rows_of(got[0])), 9)
@@ -296,7 +353,7 @@ def row(subject="a@example.com", **kw):
 
 
 class MessageTests(unittest.TestCase):
-    rule = {"id": "r", "title": "User cost spike", "query": "x", "parameters": {"n": 1}}
+    rule = {"id": "r", "title": "User cost spike", "section": "Users", "query": "x", "parameters": {"n": 1}}
 
     def test_new_subject_has_no_ratio(self):
         self.assertEqual(notify.describe(row(Baseline=0))["change"], "new")
@@ -313,7 +370,7 @@ class MessageTests(unittest.TestCase):
 
     def test_teams_stays_under_the_size_limit(self):
         long = row("n" * 500, TrendDays=[f"2026-12-{d % 28 + 1:02}T00:00:00Z" for d in range(300)], TrendCosts=[1.0] * 300)
-        m = notify.teams(self.rule, [long] * 9)
+        m = notify.teams([(self.rule, [long] * 9)] * 3)
         self.assertLessEqual(len(json.dumps(m).encode()), notify.TEAMS_MAX_BYTES)
         charts = [i for b in m["attachments"][0]["content"]["body"] for i in b.get("items", []) if i["type"].startswith("Chart")]
         self.assertTrue(charts and all("fallback" in c for c in charts))
@@ -345,7 +402,7 @@ class MessageTests(unittest.TestCase):
         self.assertIn("None", json.dumps(digest.teams(self.rule, [{**d[0], "alerts": []}], *args[2:])[0]))
 
     def test_pipeline_rules_are_up_to_date(self):
-        text = (Path(build.__file__).parent / "rules.json").read_text(encoding="utf-8")
+        text = (Path(build.__file__).parent / "queries.json").read_text(encoding="utf-8")
         self.assertEqual(text, build.build(), "run: python pipeline/build.py")
 
     def test_team_scope_rules(self):
@@ -362,21 +419,23 @@ class MessageTests(unittest.TestCase):
             notify.render_query(rules["databricks-run-as-spike"], scope=notify.scope_filter(["/subscriptions/a"]))
         with self.assertRaises(ValueError):   # reads costs around the filter
             notify.render_query({**self.rule, "query": "Costs() | count"})
-        # switched on, the Databricks rule must not reach a team's digest
+        # switched on, the Databricks rule must not reach a team
         on = [{**r, "enabled": True} for r in rules.values()]
-        with mock.patch.object(notify, "load_rules", lambda: on):
-            built = {r["id"]: r for r in json.loads(build.build())}
-        self.assertTrue(built["databricks-run-as-spike"]["allSubscriptionsOnly"])
-        self.assertIn("DatabricksSystemTableFull", built["weekly-digest"]["query"])
-        self.assertNotIn("DatabricksSystemTableFull", built["weekly-digest"]["teamQuery"])
+        for schedule, times in (("daily", 1), ("weekly", 7)):
+            kql = build.compile_schedule(schedule, on)
+            self.assertEqual((kql.count("(databricks_run_as_spike(lag"), kql.count(") | where allCosts | extend RuleNo")), (times, times))
 
     @unittest.skipUnless((Path(build.__file__).resolve().parents[2] / "scripts" / "gen_rls.py").exists(), "outside the repo")
     def test_channels_from_the_rls_config(self):
         example = str(Path(build.__file__).resolve().parents[2] / "scripts" / "teams.example.yaml")
-        found = build.channels(example, [])["parameters"]["channels"]["value"]
-        self.assertEqual([(c["id"], c["allSubscriptions"], len(c["scopes"])) for c in found],
+        found = build.channels(example, [])
+        self.assertEqual([(c["id"], c["allCosts"], len(c.get("scopes", []))) for c in found["channels"]],
                          [("all", True, 0), ("team-a", False, 2), ("team-b", False, 1)])
-        self.assertEqual([c["id"] for c in build.channels(example, ["team-b"])["parameters"]["channels"]["value"]], ["all", "team-b"])
+        self.assertEqual(found["webhooks"], {"all": "", "team-a": "", "team-b": ""})
+        found["webhooks"]["team-b"], found["channels"][2]["saveReport"] = "https://x", True
+        again = build.channels(example, ["team-b"], found)   # keeps what people filled in, drops team-a
+        self.assertEqual(again["webhooks"], {"all": "", "team-b": "https://x"})
+        self.assertEqual([(c["id"], c["saveReport"]) for c in again["channels"]], [("all", False), ("team-b", True)])
         with self.assertRaises(SystemExit):
             build.channels(example, ["nope"])
 

@@ -17,10 +17,10 @@ let textBlock = (t:string, style:dynamic) { bag_merge(style, bag_pack('type', 'T
 let cell = (t:string, style:dynamic) { bag_pack('type', 'TableCell', 'items', pack_array(textBlock(substring(plain(t), 0, 90), style))) };
 let tableRow = (a:string, b:string, c:string, d:string, style:dynamic, lastStyle:dynamic) {
     bag_pack('type', 'TableRow', 'cells', pack_array(cell(a, style), cell(b, style), cell(c, style), cell(d, lastStyle))) };
-let teamsMessage = (body:dynamic) {
-    tostring(bag_pack('type', 'message', 'attachments', pack_array(bag_pack(
-        'contentType', 'application/vnd.microsoft.card.adaptive', 'contentUrl', dynamic(null),
+let teamsCard = (body:dynamic) {
+    bag_pack('contentType', 'application/vnd.microsoft.card.adaptive', 'contentUrl', dynamic(null),
         'content', bag_merge(
             bag_pack('type', 'AdaptiveCard', '$schema', 'http://adaptivecards.io/schemas/adaptive-card.json', 'version', '1.5',
                 'msteams', bag_pack('width', 'Full'), 'body', body),
-            iff(isempty(link), dynamic({}), bag_pack('actions', pack_array(bag_pack('type', 'Action.OpenUrl', 'title', 'Open dashboard', 'url', link))))))))) };
+            iff(isempty(link), dynamic({}), bag_pack('actions', pack_array(bag_pack('type', 'Action.OpenUrl', 'title', 'Open dashboard', 'url', link)))))) };
+let teamsMessage = (cards:dynamic) { tostring(bag_pack('type', 'message', 'attachments', cards)) };

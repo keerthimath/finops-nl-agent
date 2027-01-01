@@ -1,6 +1,7 @@
 {
   "id": "user-spike",
   "title": "Unusual cost by user or resource group",
+  "section": "Users and resource groups",
   "severity": "warning",
   "schedule": "daily",
   "channel": "finops",

@@ -151,9 +151,8 @@ def teams(rule: dict, digests: list[dict], money, plain, sparkline, link: str | 
                 "msteams": {"width": "Full"}, "body": body}
         if link:
             card["actions"] = [{"type": "Action.OpenUrl", "title": "Open dashboard", "url": link}]
-        out.append({"type": "message", "attachments": [
-            {"contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": None, "content": card}]})
-    return out
+        out.append({"contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": None, "content": card})
+    return [{"type": "message", "attachments": out}]   # one message, a card per currency
 
 
 TEMPLATES = {"discord": discord, "teams": teams}

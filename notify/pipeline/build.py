@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Turn the enabled rules into self-contained KQL queries for Data Factory (pipeline/rules.json).
+"""Turn the enabled rules into two self-contained KQL queries for Data Factory, daily and weekly (pipeline/queries.json).
 
     python pipeline/build.py          # run after changing anything in rules/, then redeploy pipeline/main.bicep
-    python pipeline/build.py channels ../scripts/teams.yaml [team ...]     # one channel per RLS team (channels.local.json)
+    python pipeline/build.py channels ../scripts/teams.yaml [team ...]     # one channel per RLS team (notifications.local.json)
 
-Each query returns one row per Teams message (column Message = the JSON to post), or no rows when there is nothing to say.
+Each query returns one row, the Teams message for one channel (column Message = the JSON to post), or no row when there is
+nothing to say. Which channel it is for comes from CHANNEL, filled in by the pipeline: see rules/lib/channel.kql.
 """
 import json
 import sys
@@ -14,9 +15,19 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import notify  # noqa: E402
 
-# filled in by main.bicep, per channel. A query whose SCOPE isn't filled in doesn't run, so it can't show too much.
-LINK, SCOPE, CHANNEL, REPORT = "__DASHBOARD_LINK__", "__SCOPE__", "__CHANNEL__", "__REPORT__"
+CHANNEL, LINK = "__CHANNEL__", "__DASHBOARD_LINK__"   # filled in by the pipeline for each channel, and by main.bicep
 REPORT_ITEMS = 15   # rows per section in the report file; the card shows the rule's topItems
+SCOPE = (" | where allCosts or (isnotempty(SubAccountId) and scopeColumn == 'SubAccountId' and tolower(SubAccountId) in (scopes))"
+         " or (isnotempty(x_ResourceGroupName) and scopeColumn == 'x_ResourceGroupName' and tolower(x_ResourceGroupName) in (scopes))")
+
+
+def channel(name="", all_costs=False, column="", scopes=(), report=False, date="") -> str:
+    """What the pipeline puts in place of CHANNEL (the same list as in main.bicep)."""
+    return json.dumps([name, all_costs, column, list(scopes), report, date])
+
+
+def lib(name: str) -> str:
+    return (notify.RULES / "lib" / name).read_text(encoding="utf-8")
 
 
 def function(rule: dict) -> str:
@@ -26,73 +37,91 @@ def function(rule: dict) -> str:
     return f"let {rule['id'].replace('-', '_')} = (lagDays:long) {{\n{query}\n}};\n"
 
 
-def compile_rule(rule: dict, rules: list[dict], lag: int | None = None) -> str:
-    def lib(name):
-        return (notify.RULES / "lib" / name).read_text(encoding="utf-8")
+def calls(daily: list[dict], days: range) -> str:
+    """Every daily rule's rows for the given days back. Rules that can't be limited to a team run for the all channel only."""
+    return "union\n    " + ",\n    ".join(
+        f"({r['id'].replace('-', '_')}(lag + {back}){' | where allCosts' if r.get('allSubscriptionsOnly') else ''} | extend RuleNo = {i})"
+        for i, r in enumerate(daily) for back in days)
 
-    lag = rule["parameters"]["lagDays"] if lag is None else lag
-    name = rule["id"].replace("-", "_")
-    head = f"let ruleTitle = {json.dumps(rule['title'] + CHANNEL)};\nlet link = '{LINK}';\n" + lib("teams.kql")
-    if rule.get("kind") != "digest":
-        costs = "hubCosts()" in rule["query"]
-        kql = (head + (lib("no-data.kql") if costs else "") + function(rule) + f"{name}({lag})\n" + lib("teams-alerts.kql")
-               + (f"| union (noData({lag}))\n" if costs else ""))
+
+def once(name: str, query: str, columns: dict[str, str]) -> str:
+    """let <name> = the query's rows, calculated once. With materialize() alone, the engine plans the whole query again at each place
+    that uses it, which made the digest about three times slower. Strings get a prefix on the way: a name like 2026-01-01 would
+    come back as a date."""
+    packed = ", ".join(f"'{c}', " + (f"strcat('_', {c})" if t == "string" else c) for c, t in columns.items())
+    read = ", ".join(f"{c} = " + (f"substring(tostring(Row.{c}), 1)" if t == "string" else f"to{t}(Row.{c})") for c, t in columns.items())
+    return (f"let {name}Rows = toscalar({query}\n    | summarize make_list(bag_pack({packed})));\n"
+            f"let {name} = materialize(print Rows = {name}Rows | mv-expand Row = Rows | where isnotnull(Row)\n    | project {read});\n")
+
+
+def compile_schedule(schedule: str, rules: list[dict], lag: int | None = None) -> str:
+    daily = [r for r in rules if r["enabled"] and r["schedule"] == "daily"]
+    weekly = [r for r in rules if r["enabled"] and r["schedule"] == "weekly"]
+    lags = {r["parameters"]["lagDays"] for r in daily + weekly}
+    if len(lags) != 1 or len(weekly) > 1:
+        raise SystemExit("the rules need the same lagDays, and there can be one weekly digest")
+    title = notify.DAILY_TITLE if schedule == "daily" else weekly[0]["title"]
+    kql = (f"let channel = dynamic({CHANNEL});\nlet defaultLag = {lags.pop() if lag is None else lag};\n" + lib("channel.kql")
+           + f"let ruleTitle = strcat({json.dumps(title)}, iff(isempty(channelName), '', strcat(': ', channelName)));\nlet link = '{LINK}';\n"
+           + lib("teams.kql") + "".join(map(function, daily)))
+    if schedule == "daily":
+        sections = ", ".join(f"{i}, {json.dumps(r['section'])}" for i, r in enumerate(daily))
+        kql += (lib("no-data.kql") + f"let alertSections = datatable(RuleNo:long, Section:string) [{sections}];\nlet maxItems = {notify.TEAMS_ITEMS};\n"
+                + calls(daily, range(1)) + "\n" + lib("teams-alerts.kql")
+                + ("| union (noData(lag))\n" if any("hubCosts()" in r["query"] for r in daily) else ""))
     else:
-        daily = [r for r in rules if r["enabled"] and r["schedule"] == "daily"]
-        calls = [f"({r['id'].replace('-', '_')}({lag + back}) | extend RuleNo = {i})" for i, r in enumerate(daily) for back in range(7)]
-        longer = {**rule, "parameters": {**rule["parameters"], "topItems": REPORT_ITEMS}}
-        kql = (head + "".join(map(function, daily)) + function(longer) + f"let lag = {lag};\nlet withReport = {REPORT};\n"
-               + f"let reportItems = materialize({name}(lag));\n"
-               + "let items = materialize(reportItems\n    | order by Section asc, Currency asc, iff(Section in ('up', 'down'), abs(Current - Previous), Current) desc, Name asc\n"
-               + "    | extend Rank = row_number(1, prev(Section) != Section or prev(Currency) != Currency)\n"
-               + f"    | where Rank <= {rule['parameters']['topItems']} or Section == 'day' | project-away Rank);\n"
-               + "let weekAlerts = materialize(union\n    " + ",\n    ".join(calls) + ");\n" + lib("report.kql") + lib("teams-digest.kql"))
-    kql = "\n".join(line for line in kql.splitlines() if not line.lstrip().startswith("//")) + "\n"
-    if "@{" in kql:
-        raise SystemExit(f"{rule['id']}: Data Factory would read '@{{' in the query as an expression")
-    return kql
+        rule = weekly[0]
+        name = rule["id"].replace("-", "_")
+        kql += (function({**rule, "parameters": {**rule["parameters"], "topItems": REPORT_ITEMS}})
+                + once("reportItems", f"{name}(lag)", {"Section": "string", "Name": "string", "Current": "double", "Previous": "double", "Currency": "string", "Day": "datetime"})
+                + "let items = materialize(reportItems\n    | order by Section asc, Currency asc, iff(Section in ('up', 'down'), abs(Current - Previous), Current) desc, Name asc\n"
+                + "    | extend Rank = row_number(1, prev(Section) != Section or prev(Currency) != Currency)\n"
+                + f"    | where Rank <= {rule['parameters']['topItems']} or Section == 'day' | project-away Rank);\n"
+                + once("weekAlerts", calls(daily, range(7)), {"Subject": "string", "Day": "datetime", "Current": "double", "Baseline": "double", "Currency": "string", "RuleNo": "long"})
+                + lib("report.kql") + lib("teams-digest.kql"))
+    return "\n".join(line for line in kql.splitlines() if not line.lstrip().startswith("//")) + "\n"
 
 
 def build() -> str:
-    rules, out = [r for r in notify.load_rules() if r["enabled"]], []
-    team_rules = [r for r in rules if not r.get("allSubscriptionsOnly")]   # a team's digest must not list other rules' alerts
-    for r in rules:
-        item = {"id": r["id"], "title": r["title"], "schedule": r["schedule"], "allSubscriptionsOnly": r not in team_rules,
-                "query": compile_rule(r, rules)}
-        if r in team_rules and (team := compile_rule(r, team_rules)) != item["query"]:
-            item["teamQuery"] = team
-        out.append(item)
-    return json.dumps(out, indent=2, ensure_ascii=False) + "\n"
+    rules = notify.load_rules()
+    return json.dumps({s: compile_schedule(s, rules) for s in ("daily", "weekly")}, indent=2, ensure_ascii=False) + "\n"
 
 
-def channels(config: str, names: list[str]) -> dict:
-    """Deployment parameters: the all-subscriptions channel plus one per team in the RLS config (scripts/teams.yaml)."""
+def channels(config: str, names: list[str], current: dict | None = None) -> dict:
+    """config/notifications.json: the all-costs channel plus one per team in the RLS config (scripts/teams.yaml).
+
+    Keeps the webhook URLs, the saveReport settings and the all channel of the current file.
+    """
     import yaml
     sys.path.insert(0, str(HERE.parents[1] / "scripts"))
     import gen_rls
     plan = gen_rls.plan_from_config(yaml.safe_load(Path(config).read_text(encoding="utf-8")))
-    teams = plan.teams
-    if unknown := set(names) - {t["name"] for t in teams}:
+    if unknown := set(names) - {t["name"] for t in plan.teams}:
         raise SystemExit(f"not in {config}: {', '.join(sorted(unknown))}")
-    value = [{"id": "all", "name": "", "allSubscriptions": True, "scopeColumn": "SubAccountId", "scopes": []}]
-    for t in teams:
+    found = [{"id": "all", "name": "", "allCosts": True, "saveReport": False}]
+    for t in plan.teams:
         if not names or t["name"] in names:
             notify.scope_filter(t["subs"], plan.col)   # checks them
-            value.append({"id": t["slug"].replace("_", "-"), "name": t["name"], "allSubscriptions": False,
-                          "scopeColumn": plan.col, "scopes": t["subs"]})
-    if len({c["id"] for c in value}) < len(value):
+            found.append({"id": t["slug"].replace("_", "-"), "name": t["name"], "allCosts": False, "scopeColumn": plan.col,
+                          "scopes": t["subs"], "saveReport": False})
+    if len({c["id"] for c in found}) < len(found):
         raise SystemExit("a team can't be called 'all'")
-    return {"$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#", "contentVersion": "1.0.0.0",
-            "parameters": {"channels": {"value": value}}}
+    before = {c["id"]: c for c in (current or {}).get("channels", [])}
+    for c in found:
+        c["saveReport"] = before.get(c["id"], {}).get("saveReport", False)
+    urls = (current or {}).get("webhooks", {})
+    return {"channels": found, "webhooks": {c["id"]: urls.get(c["id"], "") for c in found}}
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["channels"] and len(sys.argv) > 2:
-        found = channels(sys.argv[2], sys.argv[3:])
-        (HERE / "channels.local.json").write_text(json.dumps(found, indent=2) + "\n", encoding="utf-8")
-        for c in found["parameters"]["channels"]["value"]:
-            print(c["id"], "-", "all subscriptions" if c["allSubscriptions"] else f"{len(c['scopes'])} by {c['scopeColumn']}")
+        file = HERE / "notifications.local.json"
+        result = channels(sys.argv[2], sys.argv[3:], json.loads(file.read_text(encoding="utf-8")) if file.exists() else None)
+        file.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        for c in result["channels"]:
+            print(c["id"], "-", "all costs" if c["allCosts"] else f"{len(c['scopes'])} by {c['scopeColumn']}",
+                  "" if result["webhooks"][c["id"]] else "(no webhook URL yet)")
     elif len(sys.argv) == 1:
-        (HERE / "rules.json").write_text(build(), encoding="utf-8")
+        (HERE / "queries.json").write_text(build(), encoding="utf-8")
     else:
         raise SystemExit(__doc__)
