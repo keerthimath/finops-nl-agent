@@ -14,6 +14,10 @@
 //     "webhooks": { "all": "https://...", "team-a": "https://..." }
 //   }
 //
+// Or one Teams workflow for every team: give the team a "destination" (teamId, channelId, and site and folder for the report) and
+// no webhook. Its messages then go to the all channel's webhook with the destination added, and the workflow delivers them there.
+// See teams-workflow.md.
+//
 // Whoever can change that file decides who sees which costs. Row-level security (RLS) can't do this filtering: Data Factory runs
 // every query, and with RLS on it must be in allow_all. Webhook URLs are secrets; they can be in a Key Vault instead (keyVaultUri).
 //
@@ -68,9 +72,15 @@ var vaultSecrets = '${endsWith(keyVaultUri, '/') ? keyVaultUri : '${keyVaultUri}
 // Data Factory expressions
 var config = 'activity(\'Get Channels\').output?.firstRow'
 var allWebhook = useVault ? 'activity(\'Get All-Costs Secret\').output?.value' : '${config}?.webhooks?.all'
-var webhook = useVault ? 'activity(\'Get Secret\').output?.value' : '${config}?.webhooks?[item().id]'
+var hasDestination = 'not(equals(item()?.destination, null))'
+var webhook = useVault ? 'activity(\'Get Secret\').output?.value' : 'if(${hasDestination}, ${allWebhook}, ${config}?.webhooks?[item().id])'
+// Complete, or the shared workflow would use its own channel and folder instead. The all channel is that own channel, so it has none.
+var destinationComplete = 'or(not(${hasDestination}), and(and(not(equals(item().id, \'all\')), and(not(empty(item()?.destination?.teamId)), not(empty(item()?.destination?.channelId)))), or(not(equals(item()?.saveReport, true)), and(not(empty(item()?.destination?.site)), not(empty(item()?.destination?.folder))))))'
 // name, allCosts, scopeColumn, scopes, saveReport, date: see rules/lib/channel.kql. JSON, so a name can't change the query.
 var channelValues = 'string(createArray(item()?.name, item()?.allCosts, item()?.scopeColumn, item()?.scopes, item()?.saveReport, pipeline().parameters.date))'
+
+// A message (JSON text, without the @) with the channel's destination added to it, if it has one
+func addressed(message string) string => 'if(equals(item()?.destination, null), ${message}, concat(substring(${message}, 0, sub(length(${message}), 1)), \',"destination":\', string(item()?.destination), \'}\'))'
 
 // A short Teams message without costs. __ID__ becomes the channel's id.
 func notice(title string, text string) string => string({
@@ -103,10 +113,7 @@ func post(name string, dependsOn array, urlExpression string, body object) objec
     turnOffAsync: true // Teams answers 202; don't wait for a status URL
   }
 }
-func postNotice(name string, dependsOn array, urlExpression string, text string) object => post(name, dependsOn, urlExpression, {
-  type: 'Expression'
-  value: '@replace(replace(\'${replace(text, '\'', '\'\'')}\', \'__ID__\', replace(replace(string(item().id), \'"\', \'\'), \'\\\', \'\')), \'__SCHEDULE__\', pipeline().parameters.schedule)'
-})
+func noticeText(text string) string => 'replace(replace(\'${replace(text, '\'', '\'\'')}\', \'__ID__\', replace(replace(string(item().id), \'"\', \'\'), \'\\\', \'\')), \'__SCHEDULE__\', pipeline().parameters.schedule)'
 func getSecret(name string, dependsOn array, url object) object => {
   name: name
   type: 'WebActivity'
@@ -134,7 +141,7 @@ resource dataFactory 'Microsoft.DataFactory/factories@2018-06-01' existing = {
 var perChannel = concat(useVault ? [
   getSecret('Get Secret', [], {
     type: 'Expression'
-    value: '@concat(\'${vaultSecrets}\', if(equals(item().id, \'all\'), \'\', concat(\'-\', item().id)), \'?api-version=7.4\')'
+    value: '@concat(\'${vaultSecrets}\', if(or(equals(item().id, \'all\'), ${hasDestination}), \'\', concat(\'-\', item().id)), \'?api-version=7.4\')'
   })
 ] : [], [
   {
@@ -144,10 +151,10 @@ var perChannel = concat(useVault ? [
     typeProperties: {
       expression: {
         type: 'Expression'
-        value: '@and(startsWith(string(coalesce(${webhook}, \'\')), \'https://\'), or(equals(item()?.allCosts, true), and(contains(createArray(\'SubAccountId\', \'x_ResourceGroupName\'), coalesce(item()?.scopeColumn, \'\')), not(empty(item()?.scopes)))))'
+        value: '@and(and(startsWith(string(coalesce(${webhook}, \'\')), \'https://\'), ${destinationComplete}), or(equals(item()?.allCosts, true), and(contains(createArray(\'SubAccountId\', \'x_ResourceGroupName\'), coalesce(item()?.scopeColumn, \'\')), not(empty(item()?.scopes)))))'
       }
       ifFalseActivities: [
-        fail('Incomplete Channel', [], '@concat(\'The channel \', item().id, \' has no webhook URL, or no scopeColumn and scopes.\')', 'IncompleteChannel')
+        fail('Incomplete Channel', [], '@concat(\'The channel \', item().id, \' has no webhook URL, an incomplete destination, or no scopeColumn and scopes.\')', 'IncompleteChannel')
       ]
     }
   }
@@ -181,16 +188,22 @@ var perChannel = concat(useVault ? [
     typeProperties: {
       expression: { type: 'Expression', value: '@not(empty(activity(\'Run Query\').output?.firstRow?.Message))' }
       ifTrueActivities: [
-        post('Post Message', [], webhook, { type: 'Expression', value: '@activity(\'Run Query\').output.firstRow.Message' })
+        post('Post Message', [], webhook, { type: 'Expression', value: '@${addressed('activity(\'Run Query\').output.firstRow.Message')}' })
       ]
     }
   }
-  postNotice('Post Not Checked', [on('Run Query', ['Failed'])], webhook, notice('Could not check: __SCHEDULE__ costs', 'The cost query failed, so this check was skipped. Details: Data Factory, Monitor, notifications.'))
+  post('Post Not Checked', [on('Run Query', ['Failed'])], webhook, {
+    type: 'Expression'
+    value: '@${addressed(noticeText(notice('Could not check: __SCHEDULE__ costs', 'The cost query failed, so this check was skipped. Details: Data Factory, Monitor, notifications.')))}'
+  })
   fail('Not Checked', [on('Post Not Checked', ['Succeeded', 'Failed'])], '@concat(\'The query failed for the channel \', item().id, \'.\')', 'NotChecked') // the notice may have succeeded, the run didn't
-  postNotice('Post Not Delivered', [
+  post('Post Not Delivered', [
     on('Run Query', ['Succeeded', 'Skipped'])
     on('Send Message', ['Failed', 'Skipped'])
-  ], allWebhook, notice('Could not deliver: __SCHEDULE__ costs for __ID__', 'This channel did not get its message. Is it complete in notifications.json, with the right webhook URL, and does its Teams workflow still exist? Details: Data Factory, Monitor, notifications.'))
+  ], allWebhook, {
+    type: 'Expression'
+    value: '@${noticeText(notice('Could not deliver: __SCHEDULE__ costs for __ID__', 'This channel did not get its message. Is it complete in notifications.json, with the right webhook URL or destination, and does its Teams workflow still exist? Details: Data Factory, Monitor, notifications.'))}'
+  })
   fail('Not Delivered', [on('Post Not Delivered', ['Succeeded', 'Failed'])], '@concat(\'The message was not delivered to the channel \', item().id, \'.\')', 'NotDelivered')
 ])
 

@@ -438,6 +438,19 @@ class MessageTests(unittest.TestCase):
         self.assertEqual([(c["id"], c["saveReport"]) for c in again["channels"]], [("all", False), ("team-b", True)])
         with self.assertRaises(SystemExit):
             build.channels(example, ["nope"])
+        found["channels"][1]["destination"] = {"teamId": "t"}
+        self.assertEqual([c.get("destination") for c in build.channels(example, [], found)["channels"]], [None, {"teamId": "t"}, None])
+
+    def test_destination_from_links(self):
+        channel = "https://teams.microsoft.com/l/channel/19%3Aab_c-1%40thread.tacv2/Cost%20Alerts?groupId=1111-22&tenantId=33&ngc=true"
+        site = "https://contoso.sharepoint.com/sites/Team1"
+        view = site + "/Shared%20Documents/Forms/AllItems.aspx"
+        for files, folder in ((view, "/Shared Documents"), (view + "?FolderCTID=0x01&id=%2Fsites%2FTeam1%2FShared%20Documents%2FCost%20Alerts&viewid=1", "/Shared Documents/Cost Alerts")):
+            self.assertEqual(build.destination(channel, files), {"teamId": "1111-22", "channelId": "19:ab_c-1@thread.tacv2", "site": site, "folder": folder})
+        for a, b in ((view, channel), (channel, "https://contoso.sharepoint.com/:f:/s/Team1/abc"), (channel, "https://evil.example/sites/Team1/Shared%20Documents/Forms/AllItems.aspx"),
+                     (channel, view + "?id=%2Fsites%2FOther%2FShared%20Documents"), (channel.replace("groupId", "x"), view)):
+            with self.subTest(a + b), self.assertRaises(SystemExit):
+                build.destination(a, b)
 
     def test_parameters_must_be_numbers(self):
         with self.assertRaises(ValueError):
