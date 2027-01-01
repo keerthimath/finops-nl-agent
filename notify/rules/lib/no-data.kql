@@ -8,7 +8,7 @@ let noData = (lagDays:long) {
     | take 1
     | summarize Rows = count()
     | where Rows == 0
-    | project Message = teamsMessage(pack_array(
+    | project Message = teamsMessage(pack_array(teamsCard(pack_array(
         textBlock(strcat('Could not check: ', ruleTitle), dynamic({"weight": "Bolder", "color": "Warning"})),
         textBlock(strcat('The hub returned no costs for ', format_datetime(day, 'yyyy-MM-dd'),
-            ' (UTC). Check that cost exports and ingestion are running and, if row-level security is on, that Data Factory is in its allow-all list.'), dynamic({})))) };
+            ' (UTC). Check that cost exports and ingestion are running and, if row-level security is on, that Data Factory is in its allow-all list.'), dynamic({})))))) };

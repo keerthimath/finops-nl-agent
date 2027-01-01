@@ -1,0 +1,8 @@
+// What one channel may see. channel = [name, allCosts, scopeColumn, scopes, saveReport, date], filled in by Data Factory for each channel.
+// Left unfilled, the query doesn't run. With no scopes, or an unknown column, hubCosts() returns nothing: never everyone's costs.
+let channelName = tostring(channel[0]);
+let allCosts = tostring(channel[1]) == 'true';
+let scopeColumn = tostring(channel[2]);
+let scopes = parse_json(tolower(tostring(channel[3])));
+let withReport = tostring(channel[4]) == 'true';
+let lag = iff(isempty(tostring(channel[5])), defaultLag, tolong((startofday(now()) - startofday(todatetime(channel[5]))) / 1d));   // date = the last day to look at

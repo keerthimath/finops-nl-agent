@@ -1,6 +1,7 @@
 {
   "id": "databricks-run-as-spike",
   "title": "Unusual Databricks usage by user",
+  "section": "Databricks usage by user",
   "severity": "warning",
   "schedule": "daily",
   "channel": "finops",

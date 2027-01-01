@@ -1,6 +1,7 @@
-// Alert rows -> one Teams message, or no row when there is nothing to report. Follows: <rule>(lagDays)
-| order by Current - Baseline desc, Subject asc
-| serialize N = row_number()
+// Alert rows of all daily rules (RuleNo = which one) -> one Teams message with a section per rule, or no row when there is nothing
+// to report. Expects: alertSections (RuleNo, Section), maxItems. Follows: the rules' rows
+| order by RuleNo asc, Current - Baseline desc, Subject asc
+| serialize N = row_number(1, prev(RuleNo) != RuleNo)
 | extend TrendDays = array_slice(TrendDays, -8, -1), TrendCosts = array_slice(TrendCosts, -8, -1)
 | extend Top = todouble(series_stats_dynamic(TrendCosts)['max']), LastDay = array_length(TrendDays) - 1,
     DriverList = iff(coalesce(array_length(Drivers), 0) > 0, Drivers, dynamic([{}]))
@@ -25,10 +26,15 @@
     bag_pack('type', 'FactSet', 'facts', Facts),
     bag_pack('type', 'Chart.HorizontalBar', 'displayMode', 'AbsoluteNoAxis', 'title', strcat('Daily ', iff(Currency == 'DBU', 'usage', 'cost'), ' (', Currency, ')'),
         'data', Bars, 'fallback', bag_pack('type', 'TextBlock', 'fontType', 'Monospace', 'text', strcat_array(Sparks, '')))))
-| order by N asc
-| summarize Count = count(), Day = take_any(Day), Items = make_list_if(Item, N <= 5)
-| where Count > 0
-| project Message = teamsMessage(array_concat(pack_array(
+| order by RuleNo asc, N asc
+| summarize Count = count(), Day = take_any(Day), Items = make_list_if(Item, N <= maxItems) by RuleNo
+| lookup kind=inner alertSections on RuleNo
+| extend Block = array_concat(pack_array(textBlock(strcat(Section, ' (', Count, iff(Count > maxItems, strcat(', showing the ', maxItems, ' largest'), ''), ')'),
+    dynamic({"weight": "Bolder", "separator": true, "spacing": "Large"}))), Items)
+| mv-expand with_itemindex = I Element = Block
+| order by RuleNo asc, I asc
+| summarize Body = make_list(Element), Day = take_any(Day)
+| where array_length(Body) > 0
+| project Message = teamsMessage(pack_array(teamsCard(array_concat(pack_array(
     textBlock(ruleTitle, dynamic({"size": "Large", "weight": "Bolder"})),
-    textBlock(strcat(Count, ' on ', format_datetime(Day, 'yyyy-MM-dd'), ' (UTC)', iff(Count > 5, ', showing the 5 largest', '')),
-        dynamic({"isSubtle": true, "spacing": "None"}))), Items))
+    textBlock(strcat(format_datetime(Day, 'yyyy-MM-dd'), ' (UTC)'), dynamic({"isSubtle": true, "spacing": "None"}))), Body))))

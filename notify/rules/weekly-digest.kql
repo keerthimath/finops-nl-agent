@@ -1,6 +1,8 @@
 // The last 7 complete UTC days against the 7 before (EffectiveCost). Run it on a Tuesday for a Monday-Sunday week.
 // One row per item: Section = total | day | service | resourceGroup | user | up | down. Current = this week, Previous =
 // the week before; for "day" rows, Name is the date and Previous is the same weekday a week earlier.
+// Cost is defined as in the FinOps hub dashboard ("Daily trend", "Monthly trend by service name" and "by resource group"): sum(EffectiveCost)
+// from Costs_v1_2, all charge categories. tests/test_notify.py checks that. Different on purpose: see README.md.
 // Parameters (from weekly-digest.json): topItems, minChange (smallest increase or decrease listed), lagDays
 let ownerTags = dynamic(['creator', 'createdby', 'created-by', 'owner']);   // same order as user-spike.kql
 let day = startofday(ago(lagDays * 1d));
