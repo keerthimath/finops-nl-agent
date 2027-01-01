@@ -7,13 +7,12 @@ changes nothing in it. You own it: recheck it after every hub upgrade.
 ## Prerequisites
 
 - A FinOps hub with Azure Data Explorer, version 12 or later (`Costs_v1_2()` must exist). Tried on version 14.
-- Owner, or Contributor plus User Access Administrator, on the hub's resource group: the deployment lets Data Factory read the
-  webhook secrets.
+- Contributor on the hub's resource group, and Storage Blob Data Contributor on its storage account to upload the webhook file.
 - A Teams channel, and someone allowed to create workflows in it.
 - For one channel per team: the RLS config (`scripts/teams.yaml`), even if RLS isn't on yet.
 
-It adds pipeline runs and a few Key Vault reads. The cost that matters is the Data Explorer cluster, which must be running at the
-scheduled time.
+It adds no new resources and no new permissions, only pipeline runs. The cost that matters is the Data Explorer cluster, which
+must be running at the scheduled time.
 
 ## Limitations
 
@@ -30,8 +29,10 @@ scheduled time.
   other's costs in it. Resource groups are matched by name, so the same name in two subscriptions counts for both. Subscription
   alerts for a resource group team show only that team's part of the subscription.
 - **Costs without a subscription (or resource group)** go to the all-subscriptions channel only. So does the Databricks rule (its data has none).
-- **Webhook URLs are secrets.** Anyone who has one can post to the channel (not read it). They're kept in Key Vault. The Teams
-  workflow belongs to the person who created it: use a shared owner, so it doesn't stop when they leave.
+- **Webhook URLs are secrets.** Anyone who has one can post to the channel (not read it). By default they're in a file in the hub's
+  storage account, so anyone who can read that account can read them, including people given Storage Blob Data Reader for
+  storage-based Power BI reports. If that's too open, use a Key Vault you already have (below). The Teams workflow belongs to the
+  person who created it: use a shared owner, so it doesn't stop when they leave.
 - **Teams accepts a message before posting it.** If a webhook is missing or refuses the message, the all-costs channel gets a
   "Could not deliver" notice (without costs) and the run fails. If the workflow accepts it and then fails, only the workflow's
   own run history shows that.
@@ -46,18 +47,43 @@ scheduled time.
 1. `python pipeline/build.py` after changing `rules/`.
 2. `python pipeline/build.py channels ../scripts/teams.yaml` writes `pipeline/channels.local.json` (real ids, git-ignored).
    Check the printed list: a channel per team, plus `all`.
-3. For each channel, create a Teams workflow ("Post to a channel when a webhook request is received"), copy its URL, then:
+3. For each channel, create a Teams workflow ("Post to a channel when a webhook request is received") and copy its URL.
+4. Put the URLs in `pipeline/webhooks.local.json` (git-ignored), using the channel ids from step 2:
+
+   ```json
+   { "all": "https://...", "<channel id>": "https://..." }
+   ```
+
+   Upload it to the hub's storage account, then delete your copy:
+
+   ```sh
+   az storage blob upload --account-name <hub storage account> -c config -n notifications.json \
+     -f pipeline/webhooks.local.json --content-type application/json --auth-mode login --overwrite
+   ```
+
+   To change a URL later, edit `config/notifications.json` in the Azure portal. No redeployment is needed. Don't put URLs in
+   `teams.yaml`: it's only read when you deploy, so they'd end up readable in the pipelines.
+5. Deploy. Always pass `channels.local.json`, and stop the two triggers first if they're running:
 
    ```sh
    az deployment group create -g <hub resource group> -f pipeline/main.bicep -p dataFactoryName=<name> \
-     -p @pipeline/channels.local.json -p webhookChannel=<channel id> webhookUrl="$(pbpaste)"
+     -p @pipeline/channels.local.json
    ```
 
-   Always pass `channels.local.json`. Stop the two triggers first if they're running.
-4. Run each pipeline once in Data Factory and check **which channel** each message lands in: a URL stored for the wrong team
+6. Run each pipeline once in Data Factory and check **which channel** each message lands in: a URL stored for the wrong team
    sends one team's costs to another. The team's name is in every title.
    Expected with RLS set up: a team's digest total matches what a member of that team sees for the same week.
-5. Start the triggers `notifications_daily` and `notifications_weekly`.
+7. Start the triggers `notifications_daily` and `notifications_weekly`.
+
+## Keep the webhook URLs in a Key Vault instead (optional)
+
+Use one you already have; this doesn't create one. Instead of step 4:
+
+- Store each URL as a secret: `notifications-webhook` for `all`, `notifications-webhook-<channel id>` for a team.
+- Give the hub's Data Factory identity **Key Vault Secrets User** on those secrets (or Get on secrets, with access policies).
+- Add `-p keyVaultUri=https://<vault>.vault.azure.net/` to every deployment. Without it, the URLs are read from storage.
+
+The vault must accept connections from Data Factory's public integration runtime.
 
 ## Save the weekly report as a file (optional)
 
@@ -73,9 +99,10 @@ change. The file holds the same costs as the card, with up to 15 rows per sectio
 
 ## Remove
 
-- **A team:** remove it from the config, redeploy, then delete its `notifications_*_<channel id>` pipelines and its
-  `notifications-webhook-<channel id>` secret. Deployments don't delete them, but the triggers stop using them.
-- **Everything:** stop and delete the two triggers, the pipelines in the `notifications` folder and the Key Vault.
+- **A team:** remove it from the config, redeploy, then delete its `notifications_*_<channel id>` pipelines and its entry in
+  `config/notifications.json` (or its secret). Deployments don't delete them, but the triggers stop using them.
+- **Everything:** stop and delete the two triggers, the pipelines in the `notifications` folder and `config/notifications.json`
+  (or the secrets).
 
 ## Tests
 
